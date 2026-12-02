@@ -137,6 +137,31 @@ CREATE TABLE IF NOT EXISTS links (
 );
 CREATE INDEX IF NOT EXISTS idx_links_system ON links(system_id);
 
+-- fixes to a document's text that an AI suggested (MCP suggest_correction), for the owner to accept or reject
+CREATE TABLE IF NOT EXISTS corrections (
+    id INTEGER PRIMARY KEY,
+    doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    page INTEGER,                    -- page of the document (NULL: a text without pages)
+    wrong TEXT NOT NULL,             -- the text as it is now (without OCR markers)
+    right TEXT NOT NULL,             -- what it should say
+    note TEXT DEFAULT '',            -- why: e.g. 'the scan shows $D418'
+    origin TEXT DEFAULT 'ai',
+    status TEXT DEFAULT 'open',      -- open | accepted | rejected
+    created TEXT, decided TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_corrections_doc ON corrections(doc_id, status);
+
+-- the AI's searches (MCP and REST), to show what the library is missing: queries that found nothing useful
+CREATE TABLE IF NOT EXISTS search_log (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    origin TEXT DEFAULT '',          -- mcp | rest
+    query TEXT NOT NULL,
+    system TEXT DEFAULT '', category TEXT DEFAULT '', doc_id INTEGER,
+    hits INTEGER DEFAULT 0,
+    coverage REAL                    -- share of the query's words found in the best hit (0-1)
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
     text, heading, keywords, content='chunks', content_rowid='id', tokenize='porter unicode61'
 );
@@ -807,6 +832,60 @@ class Library:
                         p.unlink(missing_ok=True)
             if not Path(d.path).is_absolute():
                 self._prune_empty_dirs(self.abspath(d.path).parent)   # e.g. a folder an unzip created
+
+    # ------------------------------------------------------------------ suggested corrections (from an AI)
+    def add_correction(self, doc_id: int, page: int | None, wrong: str, right: str, note: str = "",
+                       origin: str = "ai") -> tuple[int, bool]:
+        """Save a suggested fix; the same open suggestion again isn't saved twice. Returns (id, new?)."""
+        c = self.conn()
+        r = c.execute("SELECT id FROM corrections WHERE doc_id=? AND page IS ? AND wrong=? AND right=? AND status='open'",
+                      (doc_id, page, wrong, right)).fetchone()
+        if r:
+            return r["id"], False
+        with c:
+            cur = c.execute("INSERT INTO corrections(doc_id, page, wrong, right, note, origin, created) "
+                            "VALUES(?,?,?,?,?,?,?)", (doc_id, page, wrong, right, note, origin, now_iso()))
+        return cur.lastrowid, True
+
+    def corrections(self, doc_id: int | None = None, status: str | None = "open") -> list[dict]:
+        where, params = [], []
+        if doc_id is not None:
+            where.append("doc_id=?"); params.append(doc_id)
+        if status:
+            where.append("status=?"); params.append(status)
+        sql = "SELECT * FROM corrections" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY page, id"
+        return [dict(r) for r in self.conn().execute(sql, params)]
+
+    def open_correction_counts(self) -> dict[int, int]:
+        """{doc_id: open suggestions}."""
+        return {r[0]: r[1] for r in self.conn().execute(
+            "SELECT doc_id, COUNT(*) FROM corrections WHERE status='open' GROUP BY doc_id")}
+
+    def set_correction_status(self, ids: Iterable[int], status: str) -> None:
+        ids = list(ids)
+        if ids:
+            with self.conn() as c:
+                c.executemany("UPDATE corrections SET status=?, decided=? WHERE id=?",
+                              [(status, now_iso(), i) for i in ids])
+
+    # ------------------------------------------------------------------ the AI's searches
+    SEARCH_LOG_KEEP = 5000
+
+    def log_search(self, origin: str, query: str, system: str | None, category: str | None, doc_id: int | None,
+                   hits: int, coverage: float | None) -> None:
+        with self.conn() as c:
+            cur = c.execute("INSERT INTO search_log(at, origin, query, system, category, doc_id, hits, coverage) "
+                            "VALUES(?,?,?,?,?,?,?,?)", (now_iso(), origin, query[:500], system or "", category or "",
+                                                        doc_id, hits, coverage))
+            if cur.lastrowid % 100 == 0:          # now and then, drop the oldest beyond the last 5000
+                c.execute("DELETE FROM search_log WHERE id <= ?", (cur.lastrowid - self.SEARCH_LOG_KEEP,))
+
+    def search_log(self, limit: int = 5000) -> list[dict]:
+        return [dict(r) for r in self.conn().execute("SELECT * FROM search_log ORDER BY id DESC LIMIT ?", (limit,))]
+
+    def clear_search_log(self) -> None:
+        with self.conn() as c:
+            c.execute("DELETE FROM search_log")
 
     def read_text(self, d: Document) -> str:
         if not d.text_path:

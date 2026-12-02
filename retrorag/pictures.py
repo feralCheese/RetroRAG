@@ -121,11 +121,18 @@ def render(lib: Library, d: Document, page: int = 1, region=None) -> tuple[bytes
             "page": page, "pages": pages, "shown_size": list(im.size), "full_size": list(full)}
     if box:
         info["region"] = [round(v, 3) for v in box]
+    if d.kind == "pdf":
+        from .search import printed_label
+        lab = printed_label(lib, d.id, page)
+        if lab:
+            info["printed"] = lab
     return buf.getvalue(), info
 
 
 def caption(info: dict) -> str:
     where = f"page {info['page']} of {info['pages']}" if info["pages"] > 1 else "the picture"
+    if info.get("printed"):
+        where += f" (printed page {info['printed']})"
     zoom = (f", zoomed into region {info['region']}" if info.get("region") else "")
     text = (f"{info['system']} / {info['title']} ({info['category']}) - {where}{zoom}, "
             f"shown at {info['shown_size'][0]}x{info['shown_size'][1]} pixels.")

@@ -269,6 +269,10 @@ class MainWindow(QMainWindow):
         m.addAction(self.a_auto)
         m = mb.addMenu("&AI")
         m.addAction(self.a_servers); m.addAction(self.a_connect)
+        m.addSeparator()
+        m.addAction("The AI's searches…", self.show_search_log)
+        m.addAction("Fixes an AI suggested…", self.review_ai_fixes)
+        m.addSeparator()
         self.a_autostart = QAction("Start servers when RetroRAG opens", self, checkable=True,
                                    checked=self.app_settings.start_servers)
         self.a_autostart.toggled.connect(lambda v: setattr(self.app_settings, "start_servers", v))
@@ -448,9 +452,17 @@ class MainWindow(QMainWindow):
             f"{html.escape(st['embed_signature'] or 'nothing yet')}</span>")
         srv = (ok("REST + MCP servers running") if self.servers else
                bad("AI servers stopped - <b>Start servers</b> for Unsloth Studio and other HTTP clients"))
+        from ..search import found_little
+        from .search_log import groups
+        recent = groups(self.lib.search_log(500))
+        little = sum(found_little(g) for g in recent)
+        if little:
+            srv += (f" &nbsp;<a href='goto:searchlog' style='color:{t['accent']};text-decoration:none'>{little} of the "
+                    f"AI's recent searches found little ›</a>")
         mode = "Portable" if is_portable() else "Installed"
 
-        n_tiles = 7 if st["links"] else 6
+        fixes = self.lib.open_correction_counts()
+        n_tiles = 6 + bool(st["links"]) + bool(fixes)
         width = f"{100 // n_tiles}%"
 
         def tile(n, label, col=None, goto=None, action="fix"):
@@ -471,6 +483,9 @@ class MainWindow(QMainWindow):
             gone = f"<br>{st['links_gone']} gone" if st["links_gone"] else ""
             tiles.append(tile(st["links_due"], f"links to re-check{gone}", t["warn"] if st["links_due"] else None,
                               "links", "re-check"))
+        if fixes:
+            tiles.append(tile(sum(fixes.values()), f"fixes an AI suggested<br>in {len(fixes)} document(s)", t["warn"],
+                              "ai_fixes", "review"))
         tiles = "".join(tiles)
 
         def step(n, title, body):
@@ -522,11 +537,49 @@ read a drawing.</p>
         s = url.toString()
         if s == "goto:links":
             self.show_links(due_only=True)
+        elif s == "goto:ai_fixes":
+            self.review_ai_fixes()
+        elif s == "goto:searchlog":
+            self.show_search_log()
         elif s.startswith("goto:"):
             self.goto_problem(s[5:])
         else:
             from PySide6.QtGui import QDesktopServices
             QDesktopServices.openUrl(url)
+
+    def show_search_log(self):
+        from .search_log import SearchLogDialog
+        dlg = SearchLogDialog(self, self.lib)
+        dlg.try_search.connect(self._try_search)
+        dlg.show()
+        self._search_log_dlg = dlg
+
+    def _try_search(self, query: str, system: str):
+        p = self.search_panel
+        p.q.setText(query)
+        s = self.lib.find_system(system) if system else None      # the AI may have used an alias: 'C64'
+        i = p.system.findData(s.name) if s else 0
+        p.system.setCurrentIndex(max(0, i))
+        p.category.setCurrentIndex(0)
+        self.tabs.setCurrentWidget(p)
+        p.run()
+
+    def review_ai_fixes(self) -> int | None:
+        """Open the first document with fixes an AI suggested, with its list of them."""
+        fixes = self.lib.open_correction_counts()
+        if not fixes:
+            self.statusBar().showMessage("No fixes from an AI waiting.", 5000)
+            return None
+        doc_id = min(fixes)
+        self.select_doc(doc_id)
+        self.open_editor(doc_id)
+        ed = self.editors.get(doc_id)
+        if ed:
+            QTimer.singleShot(150, ed.show_fixes)
+        if len(fixes) > 1:
+            self.statusBar().showMessage(f"{len(fixes)} documents have fixes an AI suggested - this is the first; "
+                                         "the Home page takes you to the next.", 15000)
+        return doc_id
 
     def goto_problem(self, kind: str) -> int | None:
         """Filter the tree to the documents behind a Home-page number and open the first one, ready to fix."""
@@ -1071,6 +1124,12 @@ read a drawing.</p>
                 d = self.lib.document(key[1])
                 m.addAction("Put on a new disk / tape image…", lambda: self.create_image_dialog(
                     d.system_id, [i for i in self.selected_doc_ids()] or [key[1]]))
+            if key[0] in ("doc", "folder"):
+                pics = self.selected_doc_ids()
+                if 2 <= len(pics) <= 2000 and self._all_pictures(pics):
+                    m.addAction(f"Combine {len(pics)} pictures into one PDF…",
+                                lambda: self.combine_pictures(pics)).setToolTip(
+                        "For a book or manual scanned as separate page images")
             m.addSeparator()
             m.addAction("Move to…", self.move_selected_dialog)
             m.addAction("Remove…", self.remove_selected_docs)
@@ -1587,6 +1646,40 @@ read a drawing.</p>
             reveal(self.lib.abspath(d.path))
         elif action == "remove":
             self.remove_docs([doc_id])
+
+    def _all_pictures(self, ids: list[int]) -> bool:
+        q = ",".join("?" * len(ids))
+        return not self.lib.conn().execute(f"SELECT 1 FROM documents WHERE id IN ({q}) AND kind != 'image' LIMIT 1",
+                                           ids).fetchone()
+
+    def combine_pictures(self, ids: list[int]):
+        """Make page images one PDF document (combine.py), then offer to OCR it."""
+        from ..combine import combine_images
+        from .combine_dialog import CombineDialog
+        dlg = CombineDialog(self, self.lib, ids)
+        if not dlg.exec():
+            return
+        v = dlg.values()
+        for i in v["ids"]:                   # unsaved proofreading is saved (or dropped) first, so it comes along
+            if not self._close_editor(i):
+                return
+        lib = self.lib
+
+        def job(ctx):
+            return combine_images(lib, v["ids"], v["title"], v["originals"], progress=ctx.progress, log=ctx.log)
+
+        def done(new_id):
+            self.refresh_all()
+            if not new_id:
+                return
+            self.select_doc(new_id)
+            self.schedule_index()
+            d = self.lib.document(new_id)
+            if d and d.needs_ocr and QMessageBox.question(
+                    self, "Combine pictures", f"'{d.title}' is ready, {d.pages} pages. OCR it now?") == QMessageBox.Yes:
+                self.ocr_docs([new_id])
+        self.jobs.submit(f"Combine {len(v['ids'])} pictures", job, on_done=done, doc_ids=v["ids"],
+                         verb="Combining pictures")
 
     def remove_selected_docs(self):
         ids = self.selected_doc_ids()

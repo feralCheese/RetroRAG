@@ -30,6 +30,7 @@ class Result:
     kind: str
     matched: str = ""   # 'keyword', 'semantic' or 'both'
     ocr: str = ""       # for OCR text: 'proofread' or 'not proofread'
+    printed: str = ""   # the page number printed on the page, where it isn't the PDF page number
     related: list = None   # links of the hit's document: [{doc_id, title, relation, note}]
     peripheral_for: list = None   # the hit is from a peripheral / expansion of these machines
 
@@ -40,12 +41,14 @@ class Result:
             self.peripheral_for = []
 
     def citation(self) -> str:
-        return f"{self.system} / {self.title}" + (f", page {self.page}" if self.page else "")
+        return (f"{self.system} / {self.title}" + (f", page {self.page}" if self.page else "")
+                + (f" (printed {self.printed})" if self.printed else ""))
 
     def to_ai(self) -> dict:
         """What the AI gets for a hit (MCP)."""
         return {"citation": self.citation(), "doc_id": self.doc_id, "chunk_id": self.chunk_id, "page": self.page,
                 "section": self.heading, "category": self.category, "kind": self.kind, "text": self.text,
+                **({"printed_page": self.printed} if self.printed else {}),
                 **({"ocr": self.ocr} if self.ocr else {}),
                 **({"peripheral_for": self.peripheral_for} if self.peripheral_for else {}),
                 **({"related": self.related} if self.related else {})}
@@ -195,6 +198,8 @@ def search(lib: Library, query: str, k: int = 8, system: str | None = None, cate
                               r["path"], r["kind"], "both" if len(m) > 1 else next(iter(m))))
         results[-1].peripheral_for = hosts_of(r["system_id"])
         results[-1].ocr = {"ocr": "not proofread", "reviewed": "proofread"}.get(r["text_status"], "")
+        if r["kind"] == "pdf" and r["page"] is not None:
+            results[-1].printed = printed_label(lib, r["doc_id"], r["page"])
         if r["flagged"] and r["page"] is not None:
             body = _flagged_pages(lib, r["doc_id"]).get(r["page"])
             if body:
@@ -208,6 +213,50 @@ def search(lib: Library, query: str, k: int = 8, system: str | None = None, cate
             r.related = [{"doc_id": l["doc_id"], "title": l["title"], "relation": l["relation"],
                           **({"note": l["note"]} if l["note"] else {})} for l in rm.get(r.doc_id, [])[:5]]
     return results
+
+
+# ---------------------------------------------------------------------- the AI's searches, logged
+LITTLE = 0.5           # a best hit with fewer than half the words searched for "found little"
+
+
+def query_terms(query: str) -> list[str]:
+    """The words of a search that matter: no stop words, '$D011' as 'd011'."""
+    out = []
+    for t in re.findall(r"\$?[\w.]+", (query or "").lower()):
+        t = t.strip(".").lstrip("$")
+        if len(t) >= 2 and t not in STOP:
+            out.append(t)
+    return list(dict.fromkeys(out))
+
+
+def coverage(query: str, results: list[Result]) -> float | None:
+    """The share of the search's words found in its best hit (a word's ending may differ: 'interrupts' finds
+    'interrupt'). None when nothing was found."""
+    if not results:
+        return None
+    terms = query_terms(query)
+    if not terms:
+        return 1.0
+    stems = [t if len(t) <= 4 else t[:max(4, len(t) - 2)] for t in terms]
+    best = 0.0
+    for r in results:
+        hay = f"{r.text}\n{r.heading}\n{r.title}".lower()
+        best = max(best, sum(s in hay for s in stems) / len(stems))
+    return round(best, 2)
+
+
+def log_search(lib: Library, origin: str, query: str, system: str | None, category: str | None,
+               doc_id: int | None, results: list[Result]) -> None:
+    """Keep a search the AI made (if the library keeps them), with how well it went. Never fails the search."""
+    try:
+        if lib.settings.log_searches and (query or "").strip():
+            lib.log_search(origin, query.strip(), system, category, doc_id, len(results), coverage(query, results))
+    except Exception:
+        pass
+
+
+def found_little(row: dict) -> bool:
+    return not row.get("hits") or (row.get("coverage") is not None and row["coverage"] < LITTLE)
 
 
 # ---------------------------------------------------------------------- OCR text as the AI reads it
@@ -275,6 +324,38 @@ def mark_hit(text: str, body: str) -> str:
     return "\n\n".join(out)
 
 
+def page_numbers(lib: Library, d):
+    from .pagenums import page_numbers as pn
+    return pn(lib, d)
+
+
+def _printed_note(pn, page: int) -> str:
+    lab = pn.label(page)
+    return f", printed {lab}" if lab and lab != str(page) else ""
+
+
+def printed_label(lib: Library, doc_id: int, page: int) -> str:
+    """The page number printed on a PDF's page, where it differs from the PDF page number ('' if not known)."""
+    lab = page_numbers(lib, lib.document(doc_id)).label(page)
+    return lab if lab and lab != str(page) else ""
+
+
+def pdf_page_for(lib: Library, d, printed: int | str) -> tuple[int | None, str]:
+    """The PDF page that has this printed page number, or (None, why not)."""
+    pn = page_numbers(lib, d)
+    if not pn.labels:
+        return None, (f"'{d.title}' has no printed page numbers RetroRAG could read, so its pages are the PDF's "
+                      "own: ask again without printed=true.")
+    ps = pn.pdf_pages(printed)
+    if not ps:
+        return None, (f"No page of '{d.title}' is printed {printed}. Its numbering: " +
+                      "; ".join(f"PDF pages {r['pdf_pages']} are printed {r['printed']}" for r in pn.summary()))
+    if len(ps) > 1:
+        return None, (f"Printed page {printed} is PDF page {', '.join(map(str, ps))} of '{d.title}' (parts of it "
+                      "number from 1 again): ask for the PDF page you want without printed=true.")
+    return ps[0], ""
+
+
 def document_text(lib: Library, doc_id: int, page_from: int | None = None, page_to: int | None = None,
                   max_chars: int = 40000) -> str:
     """A document's text for the AI: flagged OCR words marked [?], pages not OCR'd yet said so."""
@@ -287,7 +368,9 @@ def document_text(lib: Library, doc_id: int, page_from: int | None = None, page_
     if page_from or page_to:
         pages = split_pages(text)
         lo, hi = page_from or 1, page_to or page_from or 10 ** 9
-        text = "\n\n".join(f"[page {n}]\n{b.strip()}" for n, b in pages if n is not None and lo <= n <= hi)
+        pn = page_numbers(lib, d)
+        text = "\n\n".join(f"[page {n}{_printed_note(pn, n)}]\n{b.strip()}" for n, b in pages
+                           if n is not None and lo <= n <= hi)
     if len(text) > max_chars:
         text = text[:max_chars] + f"\n\n[... truncated at {max_chars} characters; request a page range for more]"
     return text
@@ -412,7 +495,8 @@ def document_outline(lib: Library, doc_id: int, limit: int = 300) -> dict:
         for n, body in pages:
             for line in body.split("\n"):
                 m = HEADING_RE.match(line)
-                if m:
+                # in OCR text a '#' line may be the scan's own: '# chars in keyboard buffer' in a memory map
+                if m and (d.text_status not in ("ocr", "reviewed") or _heading_like(m.group(2).strip())):
                     entries.append({"level": len(m.group(1)), "title": m.group(2)[:120], "page": n})
         if len(entries) < 3:            # OCR text starts with the title as a heading: that's no contents list
             entries = []
@@ -420,9 +504,19 @@ def document_outline(lib: Library, doc_id: int, limit: int = 300) -> dict:
     if not entries and len(pages) > 1:
         entries, source = _page_heads([(n, b) for n, b in split_pages(raw) if n is not None])
     out["source"] = source or "nothing: it has no bookmarks, headings or page text"
+    pn = page_numbers(lib, d)
+    if pn.labels:
+        for e in entries:
+            lab = pn.label(e.get("page"))
+            if lab and lab != str(e["page"]):
+                e["printed"] = lab
+        out["printed_pages"] = pn.summary()
     out["entries"] = entries[:limit]
     if len(entries) > limit:
         out["more"] = f"{len(entries) - limit} more entries not shown"
     out["next"] = ("read_document(doc_id, page_from, page_to) reads a part; search_docs(query, doc_id=...) finds "
-                   "something inside it.")
+                   "something inside it." +
+                   (f" Pages are the PDF's; `printed` is the number printed on the page (from {pn.source}), which "
+                    "the book's own contents and index use: read_document and view_page take printed numbers with "
+                    "printed=true." if pn.labels else ""))
     return out

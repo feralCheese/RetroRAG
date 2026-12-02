@@ -43,20 +43,29 @@ def create_app(library: str | Path):
         text: str
         tags: str = ""
 
+    class CorrectionRequest(BaseModel):
+        wrong: str
+        right: str
+        page: int | None = None
+        note: str = ""
+
     globals()["SearchRequest"] = SearchRequest      # FastAPI resolves (string) annotations in module globals
     globals()["NoteRequest"] = NoteRequest
+    globals()["CorrectionRequest"] = CorrectionRequest
 
     def _search(query, system, category, limit, mode, include_peripherals=True, doc_id=None):
         lib.reload_settings()
-        return [r.to_dict() for r in S.search(lib, query, k=max(1, min(limit, 50)), system=system,
-                                              category=category, mode=mode, include_peripherals=include_peripherals,
-                                              doc_id=doc_id)]
+        res = S.search(lib, query, k=max(1, min(limit, 50)), system=system, category=category, mode=mode,
+                       include_peripherals=include_peripherals, doc_id=doc_id)
+        S.log_search(lib, "rest", query, system, category, doc_id, res)
+        return [r.to_dict() for r in res]
 
     @app.get("/", include_in_schema=False)
     def root():
         st = lib.stats()
         return {"name": "RetroRAG", "version": APP_VERSION, "library": str(lib.root), **st,
                 "endpoints": ["/search", "/systems", "/documents", "/documents/{id}/text", "/documents/{id}/outline",
+                              "/documents/{id}/corrections",
                               "/documents/{id}/image",
                               "/media/formats", "/images", "/docs", "/openapi.json"]}
 
@@ -131,9 +140,20 @@ def create_app(library: str | Path):
 
     @app.get("/documents/{doc_id}/text", operation_id="read_document",
              summary="Read a document's text (optionally a page range)")
-    def document_text(doc_id: int, page_from: int | None = None, page_to: int | None = None, max_chars: int = 30000):
-        if not lib.document(doc_id):
+    def document_text(doc_id: int, page_from: int | None = None, page_to: int | None = None, max_chars: int = 30000,
+                      printed: bool = Query(False, description="page_from / page_to are the numbers printed in "
+                                                                   "the book, not the PDF's pages")):
+        d = lib.document(doc_id)
+        if not d:
             raise HTTPException(404, "not found")
+        if printed:
+            got = []
+            for want in (page_from, page_to):
+                p, why = S.pdf_page_for(lib, d, want) if want is not None else (None, "")
+                if want is not None and p is None:
+                    raise HTTPException(404, why)
+                got.append(p)
+            page_from, page_to = got
         text = S.document_text(lib, doc_id, page_from, page_to, max_chars)
         return {"doc_id": doc_id, "text": text, **({"note": S.DOUBT_NOTE} if S.DOUBT in text else {})}
 
@@ -143,6 +163,24 @@ def create_app(library: str | Path):
         if not lib.document(doc_id):
             raise HTTPException(404, "not found")
         return S.document_outline(lib, doc_id)
+
+    @app.post("/documents/{doc_id}/corrections", operation_id="suggest_correction",
+              summary="Suggest a fix to a document's text (OCR misreads), for the owner to accept in the editor")
+    def suggest_correction(doc_id: int, req: CorrectionRequest):
+        from .corrections import suggest
+        if not lib.document(doc_id):
+            raise HTTPException(404, "not found")
+        out = suggest(lib, doc_id, req.wrong, req.right, req.page, req.note, origin="rest")
+        if "error" in out:
+            raise HTTPException(422, out["error"])
+        return out
+
+    @app.get("/documents/{doc_id}/corrections", operation_id="list_corrections",
+             summary="Fixes suggested for a document that the owner hasn't decided on yet")
+    def list_corrections(doc_id: int):
+        if not lib.document(doc_id):
+            raise HTTPException(404, "not found")
+        return [{k: r[k] for k in ("id", "page", "wrong", "right", "note", "created")} for r in lib.corrections(doc_id)]
 
     # ------------------------------------------------------------------ disk / tape images
     from fastapi import Response

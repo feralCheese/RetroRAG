@@ -142,6 +142,7 @@ class LibrarySettings:
     api_port: int = 8765                  # REST + OpenAPI
     mcp_port: int = 8766                  # MCP streamable HTTP at /mcp (Unsloth Studio, LM Studio, Open WebUI...)
     api_token: str = ""                   # if set, clients must send  Authorization: Bearer <token>
+    log_searches: bool = True             # keep the AI's searches (last 5000) to show what the library is missing
 
     # Ingest
     extract_archives: bool = True

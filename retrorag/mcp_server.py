@@ -26,6 +26,9 @@ Start here, for any question about a retro machine, its hardware or its software
    or photo. In a long manual, `search_docs(query, doc_id=...)` searches inside it and `get_outline(doc_id)` lists
    its contents with page numbers.
 3. Answer from what you read, citing 'System / Document, page N'. If the library doesn't cover it, say so.
+Page numbers are the PDF's. Where a book's printed page numbers differ, hits and page headers also give the
+printed one (`printed_page`, "[page 39, printed 37]"); a book's own contents or index ("see page 37") uses printed
+numbers, so pass printed=true to read_document / view_page to go by them.
 These are ordinary tools of the MCP server "retrorag": there is no skill to load first. In an app that calls
 tools from code (OpenCode's `execute`), call them as `await tools.retrorag.search_docs({ query: "...", system:
 "Amiga 500" })` and `await tools.retrorag.read_document({ doc_id: 12, page_from: 3, page_to: 4 })`, with the
@@ -48,6 +51,9 @@ carry `peripheral_for`, and their CPU, OS and memory map are the peripheral's ow
 6502 is not the C64's 6510). Use include_peripherals=false to search the machine alone.
 "My Notes" documents are the library owner's own first-hand findings - give them weight, and say when an answer
 comes from them. Save a new note with `add_note` only when the user asks you to note something down.
+When the scan (view_page) shows that OCR misread something that matters - a number, address, register, command or
+name - `suggest_correction` records the fix for the owner to accept in the proofreading editor. The text doesn't
+change until they do.
 `list_systems` also gives each system's links (web pages, docs sites, GitHub / GitLab repositories the owner saved).
 Copied ones are already in the library and searchable. A link with status "gone" is no longer online.
 
@@ -126,6 +132,7 @@ def build_server(library: str | Path):
         lib.reload_settings()
         res = S.search(lib, query, k=max(1, min(limit, 30)), system=system, category=category, mode=mode,
                        include_peripherals=include_peripherals, doc_id=doc_id)
+        S.log_search(lib, "mcp", query, system, category, doc_id, res)
         return [r.to_ai() for r in res]
 
     @mcp.tool()
@@ -153,13 +160,26 @@ def build_server(library: str | Path):
 
     @mcp.tool()
     def read_document(doc_id: int, page_from: int | None = None, page_to: int | None = None,
-                      max_chars: int = 30000) -> str:
+                      max_chars: int = 30000, printed: bool = False) -> str:
         """Read a RetroRAG document's text: whole, or a page range for PDFs and scans. Use the doc_id from
         search_docs. max_chars caps the text (default 30,000 characters, about 8,000 tokens): with a small
-        context, read a page range or ask for less. In OCR text, words OCR wasn't sure of are marked [?]."""
+        context, read a page range or ask for less. In OCR text, words OCR wasn't sure of are marked [?].
+        printed=true: page_from / page_to are the page numbers printed in the book (as its contents and index
+        give them), not the PDF's."""
         d = lib.document(doc_id)
         if not d:
             return f"No document with id {doc_id}"
+        if printed and (page_from or page_to):
+            got = []
+            for want in (page_from, page_to):
+                if want is None:
+                    got.append(None)
+                    continue
+                p, why = S.pdf_page_for(lib, d, want)
+                if p is None:
+                    return why
+                got.append(p)
+            page_from, page_to = got
         s = lib.system(d.system_id)
         head = f"# {d.title}\nSystem: {s.name if s else '?'} | Category: {d.category} | Pages: {d.pages or '-'}\n"
         from .relations import describe, related
@@ -181,7 +201,8 @@ def build_server(library: str | Path):
         return S.document_outline(lib, doc_id)
 
     @mcp.tool()
-    def view_page(doc_id: int, page: int = 1, region: list[float] | None = None) -> list[TextContent | Image]:
+    def view_page(doc_id: int, page: int = 1, region: list[float] | None = None,
+                  printed: bool = False) -> list[TextContent | Image]:
         """Look at a page of a RetroRAG document - a scan or PDF - or at a picture (a photo of a board or machine,
         a schematic, a pinout diagram), as an image. Use it for what OCR text can't give: drawings, chip markings,
         jumper and switch settings, connectors, tables and page layout - or to check doubtful OCR text.
@@ -191,11 +212,17 @@ def build_server(library: str | Path):
             page: page number (1 = first; a single picture has just page 1).
             region: zoom into part of the page: [left, top, right, bottom] as fractions of the page (0-1), e.g.
                     [0, 0, 0.5, 0.5] = top-left quarter. Shown sharper - use it to read small print.
+            printed: page is the number printed in the book (as its contents and index give it), not the PDF's.
         Each image costs about 1,500 tokens of context, so look only at the pages you need."""
         from .pictures import PictureError, caption, render
         d = lib.document(doc_id)
         if not d:
             return [TextContent(type="text", text=f"No document with id {doc_id}")]
+        if printed:
+            p, why = S.pdf_page_for(lib, d, page)
+            if p is None:
+                return [TextContent(type="text", text=why)]
+            page = p
         try:
             data, info = render(lib, d, page, region)
         except PictureError as e:
@@ -424,6 +451,23 @@ def build_server(library: str | Path):
         _index([doc_id])
         return {"doc_id": doc_id, "system": s.name, "title": lib.document(doc_id).title,
                 "saved_as": str(lib.abspath(lib.document(doc_id).path))}
+
+    @mcp.tool()
+    def suggest_correction(doc_id: int, wrong: str, right: str, page: int | None = None, note: str = "") -> dict:
+        """Suggest a fix to a RetroRAG document's text, for the library owner to accept or reject in the
+        proofreading editor - when OCR misread something (check the scan with view_page first) or the text has a
+        mistake that matters. Nothing changes until the owner accepts it.
+
+        Args:
+            doc_id: the document.
+            wrong: the text as it reads now (as read_document or search_docs show it, without the [?] marks) - a
+                   word or a few, enough to find it on the page, e.g. "LDA $D4l8".
+            right: what it should say, e.g. "LDA $D418".
+            page: the page it's on - the PDF page, as in read_document's [page N] headers (not the printed number).
+            note: how you know, e.g. "the scan shows $D418" (optional).
+        """
+        from .corrections import suggest
+        return suggest(lib, doc_id, wrong, right, page, note)
 
     @mcp.tool()
     def get_context(chunk_id: int, before: int = 1, after: int = 1) -> str:

@@ -104,6 +104,13 @@ Windows 11-style light and dark themes using the Segoe Fluent icon set. *View �
    - **Photos** aren't queued for OCR (a board photo gives a few chip numbers at best, and junk), but you can
      still OCR one with *Run OCR*. Describe a photo in its **Notes** ("A2091 rev 5, 2 MB fitted, J201 open"), so
      search finds it, and the AI can look at it (see [Connecting AI systems](#connecting-ai-systems)).
+   - **A manual scanned as one picture per page** (a folder of `page01.gif` … `page73.gif`): select the pictures,
+     or the folder they're in, and right-click → *Combine N pictures into one PDF…*. Put the pages in order (drag
+     them, *Up* / *Down*, or *Sort by name*, which puts `p2` before `p10`), give the book its title, and choose
+     what happens to the pictures: removed from the library with their files kept (the default), deleted, or kept
+     as well. The PDF goes into the same system and category. Pages you've turned in the editor are turned in the
+     PDF, and OCR text already read comes with them, so nothing is read twice. One PDF means one document to search,
+     cite, outline and read page by page, instead of 73 scraps.
    - **Variants:** a system can be a variant of another (*Variant of* in the system dialog, *Add variant…* on a system's right-click menu, or drag one system onto another). Put shared documentation on the family (e.g. *ZX Spectrum*) and only the extra material on each variant (*48K*, *128K*, *+3*). Variants can nest, e.g. *ZX Spectrum → 128K → +3*.
      - **Searching a variant** (in Search test or by the AI) returns its own documents plus everything common from its family. Searching the family returns all of them.
      - **Removing a family** keeps its variants; they move up a level.
@@ -156,6 +163,13 @@ Windows 11-style light and dark themes using the Segoe Fluent icon set. *View �
      The original file isn't changed: the turn is kept with the OCR text (`.ocr.json`), and the preview and the
      AI's `view_page` show the page turned too. A page whose text is the PDF's own is only turned; *Re-OCR* reads
      it if you want.
+   - **Fixes an AI suggested:** an AI that notices an OCR mistake while reading (`$D4l8` where the scan shows
+     `$D418`) can suggest the fix with `suggest_correction`. It never changes the text itself. The Home page shows
+     how many are waiting, and a document with some has an **AI fixes (N)** button in the editor: each one is shown
+     on the scan, with the text as it reads now, the fix and the AI's reason. *Accept* makes the change in the
+     editor (Save to keep it), *Reject* drops it. *AI → Fixes an AI suggested…* opens the next document with some.
+   - **Printed page numbers:** where the book's own page numbers differ from the PDF's (the cover and contents come
+     first, or each part starts again at 1), the page box shows the printed number too: `/ 374  (printed 37)`.
    - **Mark reviewed** records that the text is proofread.
    - The confidence threshold (default 70%) is in Settings → OCR.
    - **Preview pane** (Document tab, right of the form). Scans with OCR or extracted text switch between
@@ -304,15 +318,39 @@ instructions name the tools to start with and show the call (`await tools.retror
 so a capable model goes straight to them. A weak one may still go looking first.
 
 MCP tools: `search_docs(query, system?, category?, limit, mode, include_peripherals, doc_id?)`, `list_systems`
-(with each system's variants, peripherals and links), `list_documents`, `read_document(doc_id, page_from?, page_to?)`,
-`get_outline(doc_id)`, `view_page(doc_id, page?, region?)`, `get_related(doc_id)`, `get_context(chunk_id)`, and
-`add_note(system, title, text, tags?)` for when you ask the AI to note something down.
+(with each system's variants, peripherals and links), `list_documents`,
+`read_document(doc_id, page_from?, page_to?, printed?)`, `get_outline(doc_id)`, `view_page(doc_id, page?, region?,
+printed?)`, `get_related(doc_id)`, `get_context(chunk_id)`, `add_note(system, title, text, tags?)` for when you ask
+the AI to note something down, and `suggest_correction(doc_id, wrong, right, page?, note?)` for OCR mistakes it
+spots.
 
 **Finding the way round a long manual.** `search_docs` with a `doc_id` searches inside that one document.
 `get_outline(doc_id)` lists its contents with page numbers: the PDF's own bookmarks if it has real ones (not just
 "Page 1, Page 2…"), else the headings in its text. A scanned book has neither, so the outline is the heading at the
 top of each page, with a running head that goes on for several pages given once, with its first and last page.
 That last kind is worked out from the OCR text, so expect a stray line or two. REST has it at `/documents/{id}/outline`.
+
+**Printed page numbers.** A book's own page numbers rarely match the PDF's: the cover, contents and preface come
+first, and some books start again at 1 for each part. RetroRAG works out which PDF page is printed with which
+number, from the PDF's page labels if it has real ones, else from the numbers at the top or bottom of each page's
+text. Search hits carry `printed_page`, `read_document` marks pages `[page 39, printed 37]`, and `get_outline` gives
+both. So when a manual says "see page 112", the AI calls `read_document(doc_id, page_from=112, printed=true)`
+(`view_page` and REST's `/documents/{id}/text` take `printed` too) and gets the page the book means. Where a number
+is printed more than once (part 2's page 5 as well as part 1's), it's told which PDF pages to choose from. A scan
+whose page numbers OCR mostly missed gets none, and PDF page numbers are used as before.
+
+**OCR mistakes the AI spots.** `suggest_correction(doc_id, wrong, right, page, note)` records a fix for you to
+review (see *Fixes an AI suggested* under [Workflow](#workflow)); nothing changes until you accept it. The text
+must be on that page as `read_document` shows it, so a fix can't land somewhere else. REST:
+`POST /documents/{id}/corrections` and `GET /documents/{id}/corrections`.
+
+**What the AI looked for and didn't find.** Each search the AI makes, through MCP or REST, is logged in the library
+with how many hits it had and how many of the words searched for the best hit contained. *AI → The AI's
+searches…* lists the ones that **found little** (nothing, or a best hit with fewer than half the words), and the
+Home page says how many recent ones did. That's a list of what the library is missing: a manual to add, a word it
+uses differently (*trapdoor* where the manuals say *expansion port*: worth a note or an alias), or OCR to fix.
+Double-click a search to try it in Search test. The last 5,000 searches are kept, nothing leaves the PC, and the
+same window has a box to turn the log off.
 
 **What the AI is told about OCR text.** Words OCR was unsure of reach the AI marked `[?]` (`$D4l8[?]`), in search
 results, `read_document` and `get_context`, with a note to check numbers, addresses and names that matter against

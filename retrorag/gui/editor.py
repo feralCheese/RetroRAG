@@ -487,6 +487,12 @@ class ProofEditor(QWidget):
             "Remove lines that are mostly OCR noise - typical around diagrams and schematics")
         more.setMenu(mm)
         tb.addWidget(more)
+        self._fix_pending: set[int] = set()       # AI fixes accepted here, marked so when the text is saved
+        self._fixes_dlg = None
+        self.a_fixes = act("AI fixes", self.show_fixes, None,
+                           "Fixes an AI suggested for this text, usually after checking the scan: accept or reject "
+                           "them", "info")
+        self._refresh_fixes()
         tb.addSeparator()
         act("Find", self.show_find, "Ctrl+H", "Find / replace", "search")
         if self.has_pages:
@@ -495,7 +501,8 @@ class ProofEditor(QWidget):
             self.page_spin.setRange(1, max(1, doc.pages or 1))
             self.page_spin.valueChanged.connect(self.goto_page)
             stb.addWidget(self.page_spin)
-            stb.addWidget(QLabel(f" / {doc.pages or 1} "))
+            self.page_of = QLabel(f" / {doc.pages or 1} ")
+            stb.addWidget(self.page_of)
             for z in (act("", lambda: self.view.zoom(1 / 1.2), "Ctrl+-", "Zoom out", "zoom_out", stb),
                       act("", lambda: self.view.zoom(1.2), "Ctrl+=", "Zoom in", "zoom_in", stb),
                       act("", self.view.fit_width, None, "Fit width", "fit", stb)):
@@ -584,6 +591,7 @@ class ProofEditor(QWidget):
 
     def showEvent(self, e):
         super().showEvent(e)
+        self._refresh_fixes()                   # an AI may have suggested fixes since this tab was last shown
         if self.has_pages and not getattr(self, "_split_done", True):
             self._split_done = True
             w = max(800, self.width())
@@ -634,11 +642,76 @@ class ProofEditor(QWidget):
         p.write_text(text if text.endswith("\n") else text + "\n", "utf-8")
         self.lib.update_document(self.doc.id, text_updated=now_iso(), flagged=count_markers(text))
         self.text.document().setModified(False)
+        if self._fix_pending:
+            self.lib.set_correction_status(self._fix_pending, "accepted")
+            self._fix_pending.clear()
+            self._refresh_fixes()
         self.doc = self.lib.document(self.doc.id)
         self.saved.emit(self.doc.id)
         self.saved_lbl.setText("\u2713 Saved")
         QTimer.singleShot(2500, self.saved_lbl, lambda: self.saved_lbl.setText(""))
         return True
+
+    # ------------------------------------------------------------------ fixes an AI suggested
+    def open_fixes(self) -> list[dict]:
+        """The AI's suggestions still to decide on (those accepted here but not saved yet left out)."""
+        return [c for c in self.lib.corrections(self.doc.id) if c["id"] not in self._fix_pending]
+
+    def _refresh_fixes(self):
+        n = len(self.open_fixes())
+        self.a_fixes.setText(f"AI fixes ({n})")
+        self.a_fixes.setVisible(n > 0 or (self._fixes_dlg is not None and self._fixes_dlg.isVisible()))
+
+    def show_fixes(self):
+        from .ai_fixes import FixesDialog
+        if self._fixes_dlg is None:
+            self._fixes_dlg = FixesDialog(self)
+        else:
+            self._fixes_dlg.reload()
+        self._fixes_dlg.show()
+        self._fixes_dlg.raise_()
+
+    def _fix_span(self, c: dict):
+        from ..proofing import find_text
+        return find_text(self.text.toPlainText(), c["wrong"], c["page"] if self.has_pages else None)
+
+    def show_fix(self, c: dict) -> bool:
+        """Go to a suggested fix: its page on the scan, and the text it would change selected. False if that text
+        isn't there any more."""
+        if self.has_pages and c["page"]:
+            self._show_page(c["page"])
+        span = self._fix_span(c)
+        if not span:
+            return False
+        cur = self.text.textCursor()
+        cur.setPosition(span[0])
+        cur.setPosition(span[1], QTextCursor.KeepAnchor)
+        self.text.setTextCursor(cur)
+        self.text.centerCursor()
+        return True
+
+    def apply_fix(self, c: dict) -> bool:
+        """Make a suggested fix in the text (one undo step). Marked accepted when the text is saved."""
+        from ..proofing import corrected
+        if not self.editable or self.text.isReadOnly():
+            return False
+        span = self._fix_span(c)
+        if not span:
+            return False
+        seg = self.text.toPlainText()[span[0]:span[1]]
+        cur = QTextCursor(self.text.document())
+        cur.setPosition(span[0])
+        cur.setPosition(span[1], QTextCursor.KeepAnchor)
+        cur.insertText(corrected(seg, c["wrong"], c["right"]))
+        self._fix_pending.add(c["id"])
+        self._refresh_fixes()
+        self.saved_lbl.setText("Fixed - Save to keep the change")
+        QTimer.singleShot(5000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
+        return True
+
+    def reject_fix(self, c: dict):
+        self.lib.set_correction_status([c["id"]], "rejected")
+        self._refresh_fixes()
 
     def set_busy(self, text: str | None):
         """A job (e.g. re-OCR) is working on this document: show progress and lock editing meanwhile."""
@@ -1094,6 +1167,20 @@ class ProofEditor(QWidget):
             self.page_spin.blockSignals(True)
             self.page_spin.setValue(n)
             self.page_spin.blockSignals(False)
+            self._show_printed(n)
+
+    def _show_printed(self, n: int):
+        """' / 374  (printed 37)': the number printed on the page, where the book's numbering differs."""
+        from ..search import page_numbers
+        try:
+            pn = page_numbers(self.lib, self.doc)
+            lab = pn.label(n)
+        except Exception:
+            pn, lab = None, ""
+        printed = bool(lab) and lab != str(n)
+        self.page_of.setText(f" / {self.doc.pages or 1} " + (f" (printed {lab}) " if printed else ""))
+        self.page_of.setToolTip(f"The page number printed in the book, from {pn.source}. The book's own contents "
+                                "and index use these numbers." if printed else "")
 
     def _schedule_sync(self):
         self._sync_timer.start()

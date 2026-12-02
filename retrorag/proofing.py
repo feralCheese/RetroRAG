@@ -12,6 +12,7 @@ Marks on the page that OCR read as words (dotted rules, stars, bullets) are foun
 """
 from __future__ import annotations
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
 
@@ -224,3 +225,77 @@ def accept_words(text: str, words: set[str]) -> tuple[str, int]:
         pos = b
     out.append(text[pos:])
     return "".join(out), len(spans)
+
+
+# ---------------------------------------------------------------------- fixes an AI suggested (suggest_correction)
+def page_span(text: str, page: int | None) -> tuple[int, int] | None:
+    """Where a page's body is in a document's text (between its page marker and the next); the whole text for a
+    text without pages (page None). None if there's no such page."""
+    from .textutil import PAGE_RE
+    if page is None:
+        return 0, len(text)
+    marks = list(PAGE_RE.finditer(text))
+    for i, m in enumerate(marks):
+        if int(m.group(1)) == page:
+            return m.end(), marks[i + 1].start() if i + 1 < len(marks) else len(text)
+    return None
+
+
+def clean_quote(s: str) -> str:
+    """What an AI quotes, as the text has it: no [?] marks (search results add them), no stray spaces."""
+    return " ".join((s or "").replace("[?]", "").split())
+
+
+def _quote_rx(wrong: str) -> re.Pattern | None:
+    """The quoted words with any spacing or line breaks between them, not part of longer words."""
+    toks = clean_quote(wrong).split()
+    if not toks:
+        return None
+    pre = r"(?<![A-Za-z0-9_])" if toks[0][:1].isalnum() else ""
+    post = r"(?![A-Za-z0-9_])" if toks[-1][-1:].isalnum() else ""
+    return re.compile(pre + r"\s+".join(re.escape(t) for t in toks) + post)
+
+
+def find_text(text: str, wrong: str, page: int | None) -> tuple[int, int] | None:
+    """Where `wrong` (as the AI read it: OCR markers gone) is on the page, in `text` with its markers; a marker
+    the quote starts or ends inside is taken whole. None if it isn't there."""
+    span, rx = page_span(text, page), _quote_rx(wrong)
+    if not span or not rx:
+        return None
+    a, b = span
+    plain, raw_at, owner, last = [], [], [], a
+    for m in MARKER_RE.finditer(text, a, b):        # the page as the AI sees it, each character's place in `text`
+        for i in range(last, m.start()):
+            plain.append(text[i]); raw_at.append(i); owner.append(None)
+        for i in range(m.start(1), m.end(1)):
+            plain.append(text[i]); raw_at.append(i); owner.append((m.start(), m.end()))
+        last = m.end()
+    for i in range(last, b):
+        plain.append(text[i]); raw_at.append(i); owner.append(None)
+    f = rx.search("".join(plain))
+    if not f:
+        return None
+    s, e = raw_at[f.start()], raw_at[f.end() - 1] + 1
+    if owner[f.start()]:
+        s = owner[f.start()][0]
+    if owner[f.end() - 1]:
+        e = owner[f.end() - 1][1]
+    return s, e
+
+
+def pages_with(text: str, wrong: str) -> list[int]:
+    """The pages that have `wrong` on them (to tell an AI where it is when it gave the wrong page)."""
+    from .textutil import strip_markers
+    rx = _quote_rx(wrong)
+    return [n for n, b in split_pages(text) if n is not None and rx.search(strip_markers(b))] if rx else []
+
+
+def corrected(segment: str, wrong: str, right: str) -> str:
+    """The found text (markers and all) with the fix made: the marked words become plain text."""
+    from .textutil import strip_markers
+    plain = strip_markers(segment)
+    w = clean_quote(wrong)
+    if w in plain:
+        return plain.replace(w, right, 1)       # a marked word's own punctuation ('$D4l8,') stays
+    flat = " ".join(plain.split())              # the words were split over lines
+    return flat.replace(w, right, 1) if w in flat else right
