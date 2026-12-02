@@ -35,6 +35,7 @@ def create_app(library: str | Path):
         limit: int = 8
         mode: str = "hybrid"
         include_peripherals: bool = True
+        doc_id: int | None = None
 
     class NoteRequest(BaseModel):
         system: str
@@ -45,16 +46,18 @@ def create_app(library: str | Path):
     globals()["SearchRequest"] = SearchRequest      # FastAPI resolves (string) annotations in module globals
     globals()["NoteRequest"] = NoteRequest
 
-    def _search(query, system, category, limit, mode, include_peripherals=True):
+    def _search(query, system, category, limit, mode, include_peripherals=True, doc_id=None):
         lib.reload_settings()
         return [r.to_dict() for r in S.search(lib, query, k=max(1, min(limit, 50)), system=system,
-                                              category=category, mode=mode, include_peripherals=include_peripherals)]
+                                              category=category, mode=mode, include_peripherals=include_peripherals,
+                                              doc_id=doc_id)]
 
     @app.get("/", include_in_schema=False)
     def root():
         st = lib.stats()
         return {"name": "RetroRAG", "version": APP_VERSION, "library": str(lib.root), **st,
-                "endpoints": ["/search", "/systems", "/documents", "/documents/{id}/text", "/documents/{id}/image",
+                "endpoints": ["/search", "/systems", "/documents", "/documents/{id}/text", "/documents/{id}/outline",
+                              "/documents/{id}/image",
                               "/media/formats", "/images", "/docs", "/openapi.json"]}
 
     @app.get("/search", operation_id="search_docs", summary="Search the retro documentation library")
@@ -63,12 +66,13 @@ def create_app(library: str | Path):
                    category: str | None = Query(None, description="e.g. 'Programming Reference', 'Schematics', 'Pinouts'"),
                    limit: int = 8, mode: str = Query("hybrid", description="hybrid | keyword | semantic"),
                    include_peripherals: bool = Query(True, description="With a system: also search the "
-                                                     "peripherals and expansions that work with it")):
-        return _search(q, system, category, limit, mode, include_peripherals)
+                                                     "peripherals and expansions that work with it"),
+                   doc_id: int | None = Query(None, description="Search inside this one document only")):
+        return _search(q, system, category, limit, mode, include_peripherals, doc_id)
 
     @app.post("/search", operation_id="search_docs_post", summary="Search (JSON body)")
     def search_post(req: SearchRequest):
-        return _search(req.query, req.system, req.category, req.limit, req.mode, req.include_peripherals)
+        return _search(req.query, req.system, req.category, req.limit, req.mode, req.include_peripherals, req.doc_id)
 
     @app.get("/systems", operation_id="list_systems",
              summary="List retro systems: variants, peripherals / expansions and the machines they work with, links")
@@ -130,7 +134,15 @@ def create_app(library: str | Path):
     def document_text(doc_id: int, page_from: int | None = None, page_to: int | None = None, max_chars: int = 30000):
         if not lib.document(doc_id):
             raise HTTPException(404, "not found")
-        return {"doc_id": doc_id, "text": S.document_text(lib, doc_id, page_from, page_to, max_chars)}
+        text = S.document_text(lib, doc_id, page_from, page_to, max_chars)
+        return {"doc_id": doc_id, "text": text, **({"note": S.DOUBT_NOTE} if S.DOUBT in text else {})}
+
+    @app.get("/documents/{doc_id}/outline", operation_id="get_outline",
+             summary="A document's contents with page numbers: bookmarks, headings, or each page's top heading")
+    def document_outline(doc_id: int):
+        if not lib.document(doc_id):
+            raise HTTPException(404, "not found")
+        return S.document_outline(lib, doc_id)
 
     # ------------------------------------------------------------------ disk / tape images
     from fastapi import Response

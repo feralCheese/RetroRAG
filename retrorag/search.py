@@ -9,7 +9,7 @@ import numpy as np
 
 from .embeddings import EmbeddingError, get_embedder
 from .library import Library
-from .textutil import normalise_query_hex, split_pages, strip_markers
+from .textutil import COMMENT_LINE_RE, MARKER_RE, normalise_query_hex, split_pages, strip_markers
 
 STOP = set("a an and are as at be by for from has have how i in is it its of on or that the this to was what "
            "when where which who why will with does do can you me my".split())
@@ -29,6 +29,7 @@ class Result:
     path: str
     kind: str
     matched: str = ""   # 'keyword', 'semantic' or 'both'
+    ocr: str = ""       # for OCR text: 'proofread' or 'not proofread'
     related: list = None   # links of the hit's document: [{doc_id, title, relation, note}]
     peripheral_for: list = None   # the hit is from a peripheral / expansion of these machines
 
@@ -45,6 +46,7 @@ class Result:
         """What the AI gets for a hit (MCP)."""
         return {"citation": self.citation(), "doc_id": self.doc_id, "chunk_id": self.chunk_id, "page": self.page,
                 "section": self.heading, "category": self.category, "kind": self.kind, "text": self.text,
+                **({"ocr": self.ocr} if self.ocr else {}),
                 **({"peripheral_for": self.peripheral_for} if self.peripheral_for else {}),
                 **({"related": self.related} if self.related else {})}
 
@@ -108,8 +110,10 @@ def _fts_query(q: str) -> str:
 
 
 def _filters(lib: Library, system: str | None, category: str | None, kinds: list[str] | None,
-             peripherals: bool = True):
+             peripherals: bool = True, doc_id: int | None = None):
     where, params = [], []
+    if doc_id:
+        where.append("d.id = ?"); params.append(int(doc_id))
     if system:
         s = lib.find_system(system)
         ids = lib.system_scope(s.id, peripherals=peripherals) if s else [-1]
@@ -124,10 +128,13 @@ def _filters(lib: Library, system: str | None, category: str | None, kinds: list
 
 def search(lib: Library, query: str, k: int = 8, system: str | None = None, category: str | None = None,
            kinds: list[str] | None = None, mode: str = "hybrid", per_doc: int = 3,
-           include_peripherals: bool = True) -> list[Result]:
+           include_peripherals: bool = True, doc_id: int | None = None) -> list[Result]:
     """mode: hybrid | keyword | semantic. With a system, include_peripherals also searches the peripherals and
-    expansions that work with it (each such hit says which machines it's a peripheral for)."""
-    where, params = _filters(lib, system, category, kinds, include_peripherals)
+    expansions that work with it (each such hit says which machines it's a peripheral for). doc_id searches inside
+    that one document. Words OCR wasn't sure of are marked [?] in the hits' text."""
+    where, params = _filters(lib, system, category, kinds, include_peripherals, doc_id)
+    if doc_id:
+        per_doc = k
     c = lib.conn()
     pool = max(40, k * 6)
     ranked: dict[str, list[int]] = {}
@@ -176,7 +183,8 @@ def search(lib: Library, query: str, k: int = 8, system: str | None = None, cate
         return host_cache[sid]
     for cid in order:
         r = c.execute("""SELECT c.id, c.doc_id, c.text, c.page, c.heading, d.title, d.category, d.path, d.kind,
-                                s.name AS sysname, d.system_id FROM chunks c JOIN documents d ON d.id=c.doc_id
+                                s.name AS sysname, d.system_id, d.text_status, d.flagged
+                                FROM chunks c JOIN documents d ON d.id=c.doc_id
                                 JOIN systems s ON s.id=d.system_id WHERE c.id=?""", (cid,)).fetchone()
         if not r or per.get(r["doc_id"], 0) >= per_doc:
             continue
@@ -186,6 +194,11 @@ def search(lib: Library, query: str, k: int = 8, system: str | None = None, cate
                               r["heading"].split(" | ", 1)[-1], r["title"], r["sysname"], r["category"],
                               r["path"], r["kind"], "both" if len(m) > 1 else next(iter(m))))
         results[-1].peripheral_for = hosts_of(r["system_id"])
+        results[-1].ocr = {"ocr": "not proofread", "reviewed": "proofread"}.get(r["text_status"], "")
+        if r["flagged"] and r["page"] is not None:
+            body = _flagged_pages(lib, r["doc_id"]).get(r["page"])
+            if body:
+                results[-1].text = mark_hit(r["text"], body)
         if len(results) >= k:
             break
     if results:
@@ -197,12 +210,80 @@ def search(lib: Library, query: str, k: int = 8, system: str | None = None, cate
     return results
 
 
+# ---------------------------------------------------------------------- OCR text as the AI reads it
+DOUBT = "[?]"        # after a word OCR wasn't sure of: 'w0rd[?]'
+DOUBT_NOTE = ("Words marked [?] were read by OCR with low confidence, so the scan may say something else: check "
+              "numbers, addresses and names that matter with view_page.")
+NOT_READ = "[This page is a scan that hasn't been OCR'd yet: view_page shows it.]"
+NO_TEXT = "[No text: a scan or picture that hasn't been OCR'd. view_page shows it.]"
+_NOT_READ_RE = re.compile(r"<!--\s*no text layer[^>]*-->")
+
+
+def for_ai(text: str) -> str:
+    """OCR text with the flagged words marked [?] (not the editor's {?w0rd|42?}) and pages not OCR'd yet said so."""
+    return _NOT_READ_RE.sub(NOT_READ, MARKER_RE.sub(lambda m: m.group(1) + DOUBT, text))
+
+
+_page_cache: dict[int, tuple] = {}
+
+
+def _flagged_pages(lib: Library, doc_id: int) -> dict:
+    """Page -> text with its flag markers, for a document with flagged words (cached until the file changes)."""
+    d = lib.document(doc_id)
+    if not d or not d.text_path:
+        return {}
+    p = lib.abspath(d.text_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return {}
+    key = (str(p), st.st_mtime_ns, st.st_size)
+    hit = _page_cache.get(doc_id)
+    if hit and hit[0] == key:
+        return hit[1]
+    pages = {n: b for n, b in split_pages(lib.read_text(d)) if n is not None}
+    if len(_page_cache) > 16:
+        _page_cache.pop(next(iter(_page_cache)))
+    _page_cache[doc_id] = (key, pages)
+    return pages
+
+
+def mark_hit(text: str, body: str) -> str:
+    """A chunk's `text` (markers stripped, as indexed) with the words flagged on its page (`body`, with markers)
+    marked [?]. Chunks are paragraphs of the page with lines right-stripped, so each is found in the page's plain
+    text and the flags that fall inside it are marked. A paragraph that can't be found is left as it is."""
+    body = "\n".join(line.rstrip() for line in body.split("\n"))
+    plain, ends, last, n = [], [], 0, 0
+    for m in MARKER_RE.finditer(body):
+        plain.append(body[last:m.start()])
+        n += m.start() - last
+        plain.append(m.group(1))
+        n += len(m.group(1))
+        ends.append((n - len(m.group(1)), n))
+        last = m.end()
+    if not ends:
+        return text
+    plain.append(body[last:])
+    page = "".join(plain)
+    out = []
+    for piece in text.split("\n\n"):
+        at = page.find(piece) if piece else -1
+        if at >= 0:
+            for e in sorted({e - at for s, e in ends if s >= at and e <= at + len(piece)}, reverse=True):
+                piece = piece[:e] + DOUBT + piece[e:]
+        out.append(piece)
+    return "\n\n".join(out)
+
+
 def document_text(lib: Library, doc_id: int, page_from: int | None = None, page_to: int | None = None,
                   max_chars: int = 40000) -> str:
+    """A document's text for the AI: flagged OCR words marked [?], pages not OCR'd yet said so."""
     d = lib.document(doc_id)
     if not d:
         return ""
-    text = strip_markers(lib.read_text(d))
+    text = for_ai(lib.read_text(d))
+    if not text.strip() and d.kind in ("pdf", "image"):
+        return NO_TEXT
     if page_from or page_to:
         pages = split_pages(text)
         lo, hi = page_from or 1, page_to or page_from or 10 ** 9
@@ -217,6 +298,131 @@ def neighbours(lib: Library, chunk_id: int, before: int = 1, after: int = 1) -> 
     r = c.execute("SELECT doc_id, ord FROM chunks WHERE id=?", (chunk_id,)).fetchone()
     if not r:
         return ""
-    rows = c.execute("SELECT text FROM chunks WHERE doc_id=? AND ord BETWEEN ? AND ? AND ord > 0 ORDER BY ord",
+    rows = c.execute("SELECT text, page FROM chunks WHERE doc_id=? AND ord BETWEEN ? AND ? AND ord > 0 ORDER BY ord",
                      (r["doc_id"], r["ord"] - before, r["ord"] + after)).fetchall()
-    return "\n\n".join(x["text"] for x in rows)
+    flagged = c.execute("SELECT flagged FROM documents WHERE id=?", (r["doc_id"],)).fetchone()
+    pages = _flagged_pages(lib, r["doc_id"]) if flagged and flagged[0] else {}
+    return "\n\n".join(mark_hit(x["text"], pages[x["page"]]) if x["page"] in pages else x["text"] for x in rows)
+
+
+# ---------------------------------------------------------------------- contents list
+_PAGE_ONLY = re.compile(r"(?i)^\s*(page\s*)?[\divxlc]+\s*$")
+
+
+def _text_lines(body: str) -> list[str]:
+    """Lines of a page (with its flag markers) that read as text: not comments or page numbers, mostly letters, with
+    real words, and not mostly words OCR was unsure of (a picture read as text)."""
+    out = []
+    for line in body.split("\n"):
+        if not line.strip() or COMMENT_LINE_RE.match(line):
+            continue
+        flagged = len(MARKER_RE.findall(line))
+        plain = strip_markers(line).strip()
+        words = plain.split()
+        chars = [ch for ch in plain if not ch.isspace()]
+        real = [w for w in words if sum(ch.isalpha() for ch in w) >= 3]
+        if (_PAGE_ONLY.match(plain) or flagged * 5 > len(words) * 2 or sum(ch.isalpha() for ch in chars) < 0.6 * len(chars)
+                or not (len(real) >= 2 or (len(words) == 1 and len(real) == 1 and len(plain) >= 5))):
+            continue
+        out.append(plain)
+    return out
+
+
+_SECTION_NO = re.compile(r"^\d{1,2}(\.\d{1,2})*\.?\s+[A-Za-z]")
+_CODE_CHARS = set('$="()*<>;#&[]{}|\\')
+
+
+def _heading_like(line: str) -> bool:
+    """A short line that looks like a heading: in capitals, numbered like "2.3 Sprites", or a few title-case words.
+    Program lines (BASIC, assembler) and numbered steps that are sentences are not."""
+    words = line.split()
+    letters = [ch for ch in line if ch.isalpha()]
+    if (len(line) > 80 or line[-1] in ".,;:-?!" or not (line[0].isupper() or line[0].isdigit())
+            or _CODE_CHARS & set(line) or re.match(r"\d{3}", line)):
+        return False
+    m = _SECTION_NO.match(line)
+    if m:                                         # "7.1.3 There is no display" yes, "5 Is the clock running" no
+        return len(words) <= (12 if "." in line.split()[0].rstrip(".") else 7) and line[m.end() - 1].isupper()
+    if line[0].isdigit():
+        return False
+    if sum(ch.isupper() for ch in letters) >= max(4, 0.9 * len(letters)):
+        return True
+    long = [w for w in words if sum(ch.isalpha() for ch in w) >= 4]
+    return len(words) <= 6 and bool(long) and all(w[0].isupper() for w in long)
+
+
+def _page_heads(pages: list[tuple[int, str]]) -> tuple[list[dict], str]:
+    """A scanned book's contents from its pages: the heading at the top of each page that has one. A running head
+    repeated over several pages becomes one entry with its last page; one on pages all through the book (the book's
+    title) or scattered here and there (a logo, a word in a picture) is left out."""
+    from collections import defaultdict
+
+    def key(t: str) -> str:                       # OCR reads the same head as "THE First" and "THE FIRST"
+        return " ".join(t.split()).casefold()
+
+    total = max(1, len(pages))
+    tops = {n: [x for x in (" ".join(x.split()) for x in _text_lines(b)[:3]) if _heading_like(x)] for n, b in pages}
+    at: dict[str, list[int]] = defaultdict(list)
+    for n, hs in tops.items():
+        for k in {key(x) for x in hs}:
+            at[k].append(n)
+    noise = {k for k, ns in at.items() if len(ns) >= 3 and (max(ns) - min(ns) > total / 2 or
+                                                           max(ns) - min(ns) > 8 * len(ns) or
+                                                           (len(ns) >= 8 and " " not in k))}   # a label: "Purpose"
+    entries: list[dict] = []
+    open_: dict[str, dict] = {}
+    for n in sorted(tops):
+        head = next((x for x in tops[n] if key(x) not in noise), "")
+        if not head:
+            continue
+        e = open_.get(key(head))
+        if e and n - e.get("last_page", e["page"]) <= 8:       # a picture or listing between two pages with the head
+            e["last_page"] = n
+        else:
+            open_[key(head)] = e = {"page": n, "heading": head[:100]}
+            entries.append(e)
+    return entries, ("the heading at the top of each page that has one, a running head given once with its last page "
+                     "(it has no contents list of its own)") if entries else ""
+
+
+def document_outline(lib: Library, doc_id: int, limit: int = 300) -> dict:
+    """A document's contents, for finding your way around a long one: the PDF's own bookmarks if it has real ones,
+    else the Markdown headings in its text, else the heading at the top of each page of a scanned book."""
+    from .chunker import HEADING_RE
+    d = lib.document(doc_id)
+    if not d:
+        return {"error": f"No document with id {doc_id}"}
+    out = {"doc_id": d.id, "title": d.title, "pages": d.pages}
+    entries: list[dict] = []
+    source = ""
+    if d.kind == "pdf":
+        try:
+            import pymupdf
+            with pymupdf.open(lib.abspath(d.path)) as pdf:
+                toc = pdf.get_toc(simple=True)
+            # scanners often bookmark every page as "Page 7" or "7": that's no contents list
+            if toc and sum(bool(_PAGE_ONLY.match(t)) for _l, t, _p in toc) < len(toc) / 2:
+                entries = [{"level": lv, "title": t.strip(), "page": p} for lv, t, p in toc if t.strip()]
+                source = "the PDF's bookmarks"
+        except Exception:
+            pass
+    raw = lib.read_text(d)
+    pages = [(n, b) for n, b in split_pages(strip_markers(raw))]
+    if not entries:
+        for n, body in pages:
+            for line in body.split("\n"):
+                m = HEADING_RE.match(line)
+                if m:
+                    entries.append({"level": len(m.group(1)), "title": m.group(2)[:120], "page": n})
+        if len(entries) < 3:            # OCR text starts with the title as a heading: that's no contents list
+            entries = []
+        source = "headings in the text" if entries else ""
+    if not entries and len(pages) > 1:
+        entries, source = _page_heads([(n, b) for n, b in split_pages(raw) if n is not None])
+    out["source"] = source or "nothing: it has no bookmarks, headings or page text"
+    out["entries"] = entries[:limit]
+    if len(entries) > limit:
+        out["more"] = f"{len(entries) - limit} more entries not shown"
+    out["next"] = ("read_document(doc_id, page_from, page_to) reads a part; search_docs(query, doc_id=...) finds "
+                   "something inside it.")
+    return out

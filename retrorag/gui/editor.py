@@ -125,6 +125,33 @@ class ProofText(QPlainTextEdit):
         super().__init__()
         self.setCursorWidth(2)
 
+    def viewportEvent(self, e) -> bool:
+        """Hovering over a flagged word says how sure OCR was of it, and what the colour means."""
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QToolTip
+        if e.type() == QEvent.ToolTip:
+            tip = self.flag_tip(self.cursorForPosition(e.pos()))
+            if tip:
+                QToolTip.showText(e.globalPos(), tip, self.viewport())
+            else:
+                QToolTip.hideText()
+            return True
+        return super().viewportEvent(e)
+
+    @staticmethod
+    def flag_tip(c: QTextCursor) -> str:
+        """The hover text for the flagged word at cursor c, or '' when c isn't on one."""
+        pos = c.positionInBlock()
+        for m in MARKER_RE.finditer(c.block().text()):
+            if m.start() <= pos <= m.end():
+                conf = int(m.group(2))
+                names = ("brightest", "bright", "dimmest") if theme.is_retro() else ("red", "orange", "yellow")
+                band = (f"{names[0]}: under 40%, usually a guess" if conf < 40 else f"{names[1]}: 40-59%" if conf < 60
+                        else f"{names[2]}: 60% up to the threshold, often right")
+                return (f"OCR was {conf}% sure of “{m.group(1)}” ({band}).\n"
+                        "Ctrl+Enter accepts it, Ctrl+Del deletes it, F3 goes to the next.")
+        return ""
+
     def caret_color(self) -> QColor | None:
         """The text colour of the flagged word the cursor is in, or None when it isn't on a coloured background."""
         c = self.textCursor()

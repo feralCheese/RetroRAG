@@ -23,7 +23,8 @@ Start here, for any question about a retro machine, its hardware or its software
 1. `search_docs(query, system)` - e.g. query "trapdoor expansion", system "Amiga 500". `list_systems` gives the
    system names and aliases, and each machine's peripherals and expansions.
 2. `read_document(doc_id, page_from, page_to)` to read around a hit; `view_page(doc_id, page)` to look at a scan
-   or photo.
+   or photo. In a long manual, `search_docs(query, doc_id=...)` searches inside it and `get_outline(doc_id)` lists
+   its contents with page numbers.
 3. Answer from what you read, citing 'System / Document, page N'. If the library doesn't cover it, say so.
 These are ordinary tools of the MCP server "retrorag": there is no skill to load first. In an app that calls
 tools from code (OpenCode's `execute`), call them as `await tools.retrorag.search_docs({ query: "...", system:
@@ -33,7 +34,9 @@ argument names above.
 Systems can have variants (e.g. ZX Spectrum -> 48K, 128K): filtering by a variant also returns the documents
 common to its whole family. Hits list `related` documents (pinouts, schematics, datasheets, the source code
 implementing a chip, errata, newer revisions) - follow them with `get_related` / `read_document` when the
-question spans several documents. Text from scanned documents is OCR output and may contain recognition errors.
+question spans several documents. Text from scanned documents is OCR output and may contain recognition errors:
+hits say `ocr: "not proofread"` or `"proofread"`, and a word OCR wasn't sure of is marked [?] (`$D4l8[?]`) - check
+those with `view_page` before relying on a number, address or name. A page not OCR'd yet says so; view_page shows it.
 Documents of kind "pdf" or "image" can be looked at with `view_page` (if you can see images): use it for what OCR
 can't give - schematics, pinout diagrams, photos of boards (chip markings, jumpers, switches), tables and layouts -
 or to check doubtful OCR text. Zoom in with `region` to read small print. The "Photos" category holds the owner's
@@ -101,7 +104,8 @@ def build_server(library: str | Path):
 
     @mcp.tool()
     def search_docs(query: str, system: str | None = None, category: str | None = None,
-                    limit: int = 8, mode: str = "hybrid", include_peripherals: bool = True) -> list[dict]:
+                    limit: int = 8, mode: str = "hybrid", include_peripherals: bool = True,
+                    doc_id: int | None = None) -> list[dict]:
         """Search the RetroRAG library: manuals, programming references, schematics, pinouts, datasheets,
         service docs, source code and the owner's notes for retro computers and consoles. Start here for any
         question about a retro machine or its hardware, then read_document around a hit.
@@ -116,10 +120,12 @@ def build_server(library: str | Path):
             mode: "hybrid" (default), "keyword" (exact terms, good for register names / addresses) or "semantic".
             include_peripherals: with a system, also search the peripherals and expansions that work with it
                       (default true; their hits say `peripheral_for`).
+            doc_id: search inside this one document only, e.g. to find a register or command in a long manual.
+        Words OCR wasn't sure of are marked [?] in a hit's text.
         """
         lib.reload_settings()
         res = S.search(lib, query, k=max(1, min(limit, 30)), system=system, category=category, mode=mode,
-                       include_peripherals=include_peripherals)
+                       include_peripherals=include_peripherals, doc_id=doc_id)
         return [r.to_ai() for r in res]
 
     @mcp.tool()
@@ -140,7 +146,9 @@ def build_server(library: str | Path):
         docs = docs[: max(1, min(limit, 2000))]
         return [{"doc_id": d.id, "title": d.title, "system": names.get(d.system_id), "category": d.category,
                  "kind": d.kind, "pages": d.pages, "file": Path(d.path).name, "folder": d.group_path,
-                 "ocr": d.text_status in ("ocr", "reviewed"), "sha1": d.sha1 if d.kind == "binary" else None}
+                 "ocr": d.text_status in ("ocr", "reviewed"), "sha1": d.sha1 if d.kind == "binary" else None,
+                 **({"proofread": d.text_status == "reviewed"} if d.text_status in ("ocr", "reviewed") else {}),
+                 **({"pages_not_ocrd": True} if d.needs_ocr else {})}
                 for d in docs]
 
     @mcp.tool()
@@ -148,7 +156,7 @@ def build_server(library: str | Path):
                       max_chars: int = 30000) -> str:
         """Read a RetroRAG document's text: whole, or a page range for PDFs and scans. Use the doc_id from
         search_docs. max_chars caps the text (default 30,000 characters, about 8,000 tokens): with a small
-        context, read a page range or ask for less."""
+        context, read a page range or ask for less. In OCR text, words OCR wasn't sure of are marked [?]."""
         d = lib.document(doc_id)
         if not d:
             return f"No document with id {doc_id}"
@@ -158,8 +166,19 @@ def build_server(library: str | Path):
         links = related(lib, doc_id)
         if links:
             head += "Related documents:\n" + describe(links) + "\n"
-        head += "\n"
-        return head + S.document_text(lib, doc_id, page_from, page_to, max_chars=max(1000, min(max_chars, 100000)))
+        body = S.document_text(lib, doc_id, page_from, page_to, max_chars=max(1000, min(max_chars, 100000)))
+        if S.DOUBT in body:
+            head += S.DOUBT_NOTE + "\n"
+        return head + "\n" + body
+
+    @mcp.tool()
+    def get_outline(doc_id: int) -> dict:
+        """The contents of a RetroRAG document with page numbers, to find your way around a long manual: its
+        bookmarks, or its headings, or (for a scanned book without either) the heading at the top of each page,
+        with `last_page` where a running head goes on over several pages; that last kind is guessed from the page
+        text, so expect some noise. Then
+        read_document(doc_id, page_from, page_to) the part you need, or search_docs(query, doc_id=...) inside it."""
+        return S.document_outline(lib, doc_id)
 
     @mcp.tool()
     def view_page(doc_id: int, page: int = 1, region: list[float] | None = None) -> list[TextContent | Image]:

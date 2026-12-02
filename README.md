@@ -144,7 +144,7 @@ Windows 11-style light and dark themes using the Segoe Fluent icon set. *View �
    | click on the scan | jump to that line in the text |
 
    - **Seeing what to fix:** the magnifier strip above the text shows the current line from the scan, enlarged, with the word boxed. On the page, the word flashes when you move to it, and *Spotlight* dims everything except the current line.
-   - **The colours** behind flagged words show how sure Tesseract was (the number in the marker): **red** under 40% (a guess, usually wrong), **orange** 40–59%, **yellow** 60% up to the threshold (often right, but check it). Words above the threshold aren't flagged. In the retro theme, brighter means less sure. On the scan, faint red boxes are the words flagged when the page was read, the blue outline is the current line and orange is the current word.
+   - **The colours** behind flagged words show how sure Tesseract was (the number in the marker): **red** under 40% (a guess, usually wrong), **orange** 40–59%, **yellow** 60% up to the threshold (often right, but check it). Words above the threshold aren't flagged. In the retro theme, brighter means less sure. On the scan, faint red boxes are the words flagged when the page was read, the blue outline is the current line and orange is the current word. Rest the mouse on a flagged word to see how sure OCR was and the keys that deal with it.
    - **Accept words read clearly elsewhere** (*More* menu): a flagged word that OCR read with 90%+ confidence at least 3 times elsewhere in the same book is almost always right as read. This lists those words, each shown on the scan; untick any that look wrong and accept the rest in one go (Ctrl+Z undoes it). Some words are left for you: those with a look-alike spelling in the book (`CHRS` beside `CHR$`, `move.1` beside `move.l`), those with a lone digit among letters (`movem.1`), and those under 3 characters (dashes and dots often come out as "we" or "on"). On the books it was tried on, it cleared about 1 flag in 8.
    - **Delete dots, dashes and stars read as words** (*More* menu): dotted and dashed rules, rows of stars, bullets and quote marks often come back from OCR as "words" like `eee`, `cece` or `IKK`. Their boxes on the scan give them away: they're far flatter or shorter than the page's text. This lists them, each shown on the scan. Untick any that are real text and delete the rest in one go; a line left empty goes too, and Ctrl+Z undoes it. Leader dots (which can end in a page number), and single letters next to a sign like `N=`, are left alone. On the books it was tried on, this was another 1 flag in 8.
    - **Flagged "words" in drawings:** in schematics, Tesseract sometimes reads part of the drawing (a chip outline, a wire, a pin box) as a short word, e.g. `{?Fs|46?}` with a box covering a whole IC. That's not text, so delete it: **Ctrl+Del** removes the flagged word at the cursor and jumps to the next one. *More → Remove drawing shapes read as words* clears a whole page. New OCR runs skip these shapes automatically (Settings → OCR → *Ignore drawing shapes…*). The rule of thumb: if it's real text, fix it and press Ctrl+Enter; if it's part of a drawing, Ctrl+Del.
@@ -303,10 +303,22 @@ server's tools up front: for RetroRAG, the first few alphabetically, which leave
 instructions name the tools to start with and show the call (`await tools.retrorag.search_docs({ query, system })`),
 so a capable model goes straight to them. A weak one may still go looking first.
 
-MCP tools: `search_docs(query, system?, category?, limit, mode, include_peripherals)`, `list_systems` (with each
-system's variants, peripherals and links), `list_documents`, `read_document(doc_id, page_from?, page_to?)`,
-`view_page(doc_id, page?, region?)`, `get_related(doc_id)`, `get_context(chunk_id)`, and
+MCP tools: `search_docs(query, system?, category?, limit, mode, include_peripherals, doc_id?)`, `list_systems`
+(with each system's variants, peripherals and links), `list_documents`, `read_document(doc_id, page_from?, page_to?)`,
+`get_outline(doc_id)`, `view_page(doc_id, page?, region?)`, `get_related(doc_id)`, `get_context(chunk_id)`, and
 `add_note(system, title, text, tags?)` for when you ask the AI to note something down.
+
+**Finding the way round a long manual.** `search_docs` with a `doc_id` searches inside that one document.
+`get_outline(doc_id)` lists its contents with page numbers: the PDF's own bookmarks if it has real ones (not just
+"Page 1, Page 2…"), else the headings in its text. A scanned book has neither, so the outline is the heading at the
+top of each page, with a running head that goes on for several pages given once, with its first and last page.
+That last kind is worked out from the OCR text, so expect a stray line or two. REST has it at `/documents/{id}/outline`.
+
+**What the AI is told about OCR text.** Words OCR was unsure of reach the AI marked `[?]` (`$D4l8[?]`), in search
+results, `read_document` and `get_context`, with a note to check numbers, addresses and names that matter against
+the scan with `view_page`. Search hits and `list_documents` say whether OCR text has been proofread (`ocr:
+"not proofread"` or `"proofread"`), and a page that hasn't been OCR'd yet says so instead of coming back empty.
+Proofreading in the editor removes the marks: once a word is fixed or accepted, the AI sees it as plain text.
 
 **Pictures.** `view_page` shows the AI a page of a scan or PDF, or a picture, as an image. That's for what OCR
 can't give: schematics, pinout diagrams, tables, and photos of boards (chip markings, jumper and switch
