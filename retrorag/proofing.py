@@ -1,4 +1,4 @@
-"""Confirming flagged OCR words in bulk.
+"""Clearing flagged OCR words in bulk: accepting words read clearly elsewhere, deleting marks read as words.
 
 A flagged word that the OCR read clearly (90%+) at least three times elsewhere in the same book is very likely right
 as read - unless the book also has a look-alike spelling of it (CHRS beside CHR$, move.1 beside move.l): then the OCR
@@ -7,6 +7,8 @@ digits ('movem.1' for movem.l, 'C0PY'), and a word of fewer than three letters o
 specks are too often read as "we", "on", "as".
 
 Tried on five OCR'd books: about 98% of the words these rules pick are right as read.
+
+Marks on the page that OCR read as words (dotted rules, stars, bullets) are found from their boxes - see stray_marks.
 """
 from __future__ import annotations
 
@@ -57,12 +59,14 @@ def lookalikes(word: str) -> set[str]:
 
 @dataclass
 class Candidate:
-    word: str                    # as read, without the punctuation around it
+    word: str                    # as read (without the punctuation around it, for words to accept)
     flagged: int = 0             # times flagged in the text now
     lowest: int = 100            # lowest confidence among those
     clear: int = 0               # times read clearly elsewhere
     pages: list[int] = field(default_factory=list)              # pages where it's flagged
     spots: list[tuple[int, list[float]]] = field(default_factory=list)   # (page, word box) on the scan
+    why: str = ""                # for marks to delete: why it isn't text
+    spans: list[tuple[int, int]] = field(default_factory=list)  # for marks to delete: where the markers are
 
 
 def confirmable(text: str, ocr: dict | None, threshold: int = 70) -> list[Candidate]:
@@ -104,6 +108,106 @@ def confirmable(text: str, ocr: dict | None, threshold: int = 70) -> list[Candid
             if n is not None and (not c.pages or c.pages[-1] != n):
                 c.pages.append(n)
     return sorted((c for c in found.values() if c.clear >= 0), key=lambda c: (-c.flagged, c.word.lower()))
+
+
+# ---------------------------------------------------------------------- marks on the page read as words
+# Dotted and dashed rules, rows of stars, bullets and quote marks often come back from OCR as "eee", "cece", "IKK",
+# "OOo". Their boxes give them away: far flatter or shorter than the letters of the page (lowercase words without
+# ascenders are ~0.75 of the page's text height, and fewer than 1 in 200 of those read clearly is under 0.58).
+FLAT = 0.4       # box under this x the page's text height: a dot, a dash, a rule - whatever it was read as
+SHORT = 0.6      # under this, with letters never read clearly anywhere in the book: stars, bullets, quote marks
+
+
+def mark_reason(word: dict, ref_h: float, page_h: int, threshold: int, clear: Counter) -> str:
+    """Why this flagged OCR word (from the OCR record) is a mark on the page rather than text, or ''."""
+    from .ocr import is_graphic_word
+    t = word.get("t", "")
+    k = core(t)
+    alnum = sum(ch.isalnum() for ch in k)
+    # leader dots can end in a page number; one letter stuck to a sign ('N=', 'M+') is often a real letter
+    if not alnum or "..." in t or (alnum == 1 and len(t) > 1):
+        return ""
+    if is_graphic_word(word, ref_h, page_h, threshold):
+        return "too big: part of a drawing"
+    if not ref_h:
+        return ""
+    h = (word["b"][3] - word["b"][1]) / ref_h
+    if h < FLAT:
+        return "too flat for letters"
+    if h < SHORT and any(ch.isalpha() for ch in k) and not clear[k]:
+        return "too short for letters"
+    return ""
+
+
+def stray_marks(text: str, ocr: dict | None, threshold: int = 70) -> list[Candidate]:
+    """Flagged 'words' in `text` that are marks on the scan (see mark_reason), grouped by how they were read, most
+    frequent first. Each carries the spans of its markers in `text`. A flagged word the user has changed since OCR is
+    left alone."""
+    from .align import align, page_tokens
+    from .ocr import reference_height
+    from .textutil import PAGE_RE
+    pages = (ocr or {}).get("pages") or {}
+    if not pages:
+        return []
+    clear = Counter(core(w.get("t", "")) for pj in pages.values() for line in pj.get("lines", [])
+                    for w in line.get("words", []) if w.get("c", 0) >= CLEAR)
+    found: dict[str, Candidate] = {}
+    ms = list(PAGE_RE.finditer(text))
+    for i, m in enumerate(ms):
+        n = int(m.group(1))
+        pj = pages.get(str(n))
+        lo, hi = m.start(), (ms[i + 1].start() if i + 1 < len(ms) else len(text))
+        if not pj or not pj.get("lines") or "{?" not in text[lo:hi]:
+            continue
+        ref_h = reference_height([w for line in pj["lines"] for w in line["words"]], threshold)
+        for tok in align(page_tokens(text, lo, hi), pj):
+            if not tok.marker or tok.ref is None:
+                continue
+            w = pj["lines"][tok.ref[0]]["words"][tok.ref[1]]
+            if tok.text != w.get("t"):
+                continue
+            why = mark_reason(w, ref_h, pj.get("height", 0), threshold, clear)
+            if not why:
+                continue
+            c = found.setdefault(tok.text, Candidate(tok.text))
+            if why not in c.why:
+                c.why = f"{c.why}; {why}" if c.why else why
+            c.flagged += 1
+            c.lowest = min(c.lowest, int(round(w.get("c", 0))))
+            if not c.pages or c.pages[-1] != n:
+                c.pages.append(n)
+                if len(c.spots) < SPOTS:
+                    c.spots.append((n, w["b"]))
+            c.spans.append((tok.start, tok.end))
+    return sorted(found.values(), key=lambda c: (-c.flagged, c.word.lower()))
+
+
+def deletion_edits(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
+    """Edits (start, end, replacement), last first, that delete the markers at `spans` - each with a space beside
+    it - and drop lines left with nothing on them."""
+    lines: dict[int, list] = {}
+    for a, b in spans:
+        lines.setdefault(text.rfind("\n", 0, a) + 1, []).append((a, b))
+    edits = []
+    for ls, sp in lines.items():
+        le = text.find("\n", ls)
+        le = len(text) if le < 0 else le
+        line = text[ls:le]
+        for a, b in sorted(sp, reverse=True):
+            a, b = a - ls, b - ls
+            if b < len(line) and line[b] == " ":
+                b += 1
+            elif a > 0 and line[a - 1] == " ":
+                a -= 1
+            line = line[:a] + line[b:]
+        edits.append((ls, le, line) if line.strip() else (ls, min(len(text), le + 1), ""))
+    return sorted(edits, reverse=True)
+
+
+def apply_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
+    for a, b, new in sorted(edits, reverse=True):
+        text = text[:a] + new + text[b:]
+    return text
 
 
 def accept_spans(text: str, words: set[str]) -> list[tuple[int, int, str]]:

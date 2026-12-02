@@ -1,4 +1,5 @@
-"""Review list for accepting, in one go, flagged words the OCR read clearly elsewhere in the book (see ..proofing)."""
+"""Review lists for clearing flagged OCR words in one go (see ..proofing): accepting words read clearly elsewhere in
+the book, and deleting marks on the page (dotted rules, stars, bullets) that OCR read as words."""
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
@@ -11,27 +12,42 @@ from . import theme
 
 PREVIEW_W = 380
 
+MODES = {
+    "accept": dict(
+        title="Accept words read clearly elsewhere", col="Read clearly", verb="Accept", noun="word",
+        intro=f"These flagged words were read with {CLEAR}%+ confidence at least {MIN_CLEAR} times elsewhere in this "
+              "book, and nothing that looks like them (l and 1, S and $, O and 0…) appears in it, so they're very "
+              "likely right as read. Click a word to see it on the scan, untick any that look wrong, then accept the "
+              "rest. Ctrl+Z undoes it."),
+    "delete": dict(
+        title="Delete marks read as words", col="Why", verb="Delete", noun="mark",
+        intro="These flagged \"words\" are dots, dashes, rules, stars and bullets that OCR read as letters: their boxes "
+              "on the scan are far too flat or short for text (or drawing-sized). Click one to see it on the scan, "
+              "untick any that are real text, then delete the rest. A line left empty goes too. Ctrl+Z undoes it."),
+}
+
 
 class ConfirmWordsDialog(QDialog):
-    def __init__(self, parent, cands: list[Candidate], render, ocr_pages: dict):
-        """render(page) -> PIL image of that page, or None; ocr_pages: the OCR record's pages (their pixel sizes)."""
+    def __init__(self, parent, cands: list[Candidate], render, ocr_pages: dict, mode: str = "accept"):
+        """render(page) -> PIL image of that page, or None; ocr_pages: the OCR record's pages (their pixel sizes);
+        mode: "accept" or "delete"."""
         super().__init__(parent)
-        self.setWindowTitle("Accept words read clearly elsewhere")
+        self.mode = mode
+        self.m = MODES[mode]
+        self.setWindowTitle(self.m["title"])
         self.cands = cands
         self._render = render
         self._pages = ocr_pages or {}
         self._imgs: dict = {}
         lay = QVBoxLayout(self)
-        intro = QLabel(f"These flagged words were read with {CLEAR}%+ confidence at least {MIN_CLEAR} times elsewhere "
-                       "in this book, and nothing that looks like them (l and 1, S and $, O and 0…) appears in it, so "
-                       "they're very likely right as read. Click a word to see it on the scan, untick any that look "
-                       "wrong, then accept the rest. Ctrl+Z undoes it.")
+        intro = QLabel(self.m["intro"])
         intro.setWordWrap(True)
         lay.addWidget(intro)
 
         body = QHBoxLayout()
         self.table = QTableWidget(len(cands), 4)
-        self.table.setHorizontalHeaderLabels(["Word", "Flagged", "Read clearly", "Lowest %"])
+        self.table.setHorizontalHeaderLabels(["Read as" if mode == "delete" else "Word", "Flagged", self.m["col"],
+                                              "Lowest %"])
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -48,11 +64,11 @@ class ConfirmWordsDialog(QDialog):
             it.setData(Qt.UserRole, r)
             it.setFont(theme.mono_font(10))
             self.table.setItem(r, 0, it)
-            for col, v in ((1, c.flagged), (2, c.clear), (3, c.lowest)):
+            for col, v in ((1, c.flagged), (2, c.why if mode == "delete" else c.clear), (3, c.lowest)):
                 x = QTableWidgetItem()
                 x.setData(Qt.DisplayRole, v)
                 x.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-                x.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                x.setTextAlignment((Qt.AlignLeft if isinstance(v, str) else Qt.AlignRight) | Qt.AlignVCenter)
                 self.table.setItem(r, col, x)
         self.table.blockSignals(False)
         self.table.setSortingEnabled(True)
@@ -114,7 +130,7 @@ class ConfirmWordsDialog(QDialog):
         ticked = [self._cand(r) for r in range(self.table.rowCount())
                   if self.table.item(r, 0).checkState() == Qt.Checked]
         n = sum(c.flagged for c in ticked)
-        self.ok.setText(f"Accept {n:,} word{'s' if n != 1 else ''}")
+        self.ok.setText(f"{self.m['verb']} {n:,} {self.m['noun']}{'s' if n != 1 else ''}")
         self.ok.setEnabled(n > 0)
 
     def _page(self, n: int):
@@ -153,10 +169,11 @@ class ConfirmWordsDialog(QDialog):
         finally:
             QApplication.restoreOverrideCursor()
         pages = ", ".join(str(p) for p in c.pages[:12]) + ("…" if len(c.pages) > 12 else "")
-        more = QLabel(("" if shown else "No picture of this word on the scan.\n\n") +
+        more = QLabel(("" if shown else "No picture of this on the scan.\n\n") +
                       f"Flagged {c.flagged} time{'s' if c.flagged != 1 else ''}"
                       + (f", on page{'s' if len(c.pages) != 1 else ''} {pages}" if pages else "") +
-                      f".\nRead clearly {c.clear} times elsewhere.")
+                      (f".\nRead clearly {c.clear} times elsewhere." if self.mode == "accept" else
+                       f".\n{c.why[:1].upper()}{c.why[1:]}."))
         more.setWordWrap(True)
         self.spots_lay.addWidget(more)
 
@@ -168,7 +185,8 @@ class ConfirmWordsDialog(QDialog):
             return None
         sx, sy = img.width / pj["width"], img.height / pj["height"]
         x0, y0, x1, y1 = box
-        h = max(1.0, (y1 - y0))
+        from ..ocr import reference_height                # a dotted rule's box is a sliver: size by the text
+        h = max(1.0, (y1 - y0), reference_height([w for ln in pj.get("lines", []) for w in ln.get("words", [])], 70))
         cx0, cy0 = max(0, int((x0 - 5 * h) * sx)), max(0, int((y0 - 0.8 * h) * sy))
         cx1, cy1 = min(img.width, int((x1 + 5 * h) * sx)), min(img.height, int((y1 + 0.8 * h) * sy))
         if cx1 <= cx0 or cy1 <= cy0:

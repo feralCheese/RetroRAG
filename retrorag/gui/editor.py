@@ -448,6 +448,9 @@ class ProofEditor(QWidget):
         mm.addAction("Accept words read clearly elsewhere…", self.accept_clear_words).setToolTip(
             "Accept in one go the flagged words OCR read clearly (90%+) at least 3 times elsewhere in this book - "
             "after a look at the list")
+        mm.addAction("Delete dots, dashes and stars read as words…", self.delete_stray_marks).setToolTip(
+            "Delete in one go the flagged 'words' whose box on the scan is far too flat or short for text - dotted "
+            "rules, rows of stars, bullets - after a look at the list")
         mm.addAction("Accept all flagged words on this page", self.accept_page)
         mm.addAction("Accept all flagged words in document…", self.accept_all)
         mm.addSeparator()
@@ -607,7 +610,7 @@ class ProofEditor(QWidget):
         self.doc = self.lib.document(self.doc.id)
         self.saved.emit(self.doc.id)
         self.saved_lbl.setText("\u2713 Saved")
-        QTimer.singleShot(2500, lambda: self.saved_lbl.setText(""))
+        QTimer.singleShot(2500, self.saved_lbl, lambda: self.saved_lbl.setText(""))
         return True
 
     def set_busy(self, text: str | None):
@@ -826,8 +829,53 @@ class ProofEditor(QWidget):
             c.setPosition(b, QTextCursor.KeepAnchor)
             c.insertText(word)
         c.endEditBlock()
-        self.saved_lbl.setText(f"Accepted {len(spans):,} word{'s' if len(spans) != 1 else ''} - Save to keep them")
-        QTimer.singleShot(6000, lambda: self.saved_lbl.setText(""))
+        n = len(spans)
+        self.saved_lbl.setText(f"Accepted {n:,} word{'s' if n != 1 else ''} - Save to keep the change")
+        QTimer.singleShot(6000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
+
+    def delete_stray_marks(self):
+        """Delete, after a look at the list, flagged 'words' that are dots, dashes, stars or drawing shapes on the scan."""
+        from PySide6.QtWidgets import QApplication, QDialog
+        from ..proofing import deletion_edits, stray_marks
+        from .confirm_words import ConfirmWordsDialog
+        title = "Delete marks read as words"
+        if self.text.isReadOnly():
+            return
+        text = self.text.toPlainText()
+        if not MARKER_RE.search(text):
+            QMessageBox.information(self, title, "There are no flagged words left in this document.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            cands = stray_marks(text, self.ocr, self.threshold)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not cands:
+            QMessageBox.information(self, title, "None of the flagged words looks like a dot, dash, star or drawing on "
+                                    "the scan (their boxes are the size of text), so there's nothing to delete in "
+                                    "one go.")
+            return
+
+        def page_image(n):
+            return self._img_cache.get(n) or render_page(self.lib, self.doc, n, dpi=150)
+
+        dlg = ConfirmWordsDialog(self, cands, page_image, self.ocr.get("pages", {}), mode="delete")
+        if dlg.exec() != QDialog.Accepted or self.text.toPlainText() != text:
+            return
+        chosen = dlg.words()
+        edits = deletion_edits(text, [s for c in cands if c.word in chosen for s in c.spans])
+        if not edits:
+            return
+        n = sum(c.flagged for c in cands if c.word in chosen)
+        c = QTextCursor(self.text.document())       # not the user's cursor: theirs stays where it was
+        c.beginEditBlock()
+        for a, b, new in edits:                     # last first, so the earlier positions still hold
+            c.setPosition(a)
+            c.setPosition(b, QTextCursor.KeepAnchor)
+            c.insertText(new)
+        c.endEditBlock()
+        self.saved_lbl.setText(f"Deleted {n:,} mark{'s' if n != 1 else ''} - Save to keep the change")
+        QTimer.singleShot(6000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
 
     def accept_all(self):
         n = count_markers(self.text.toPlainText())
@@ -891,7 +939,7 @@ class ProofEditor(QWidget):
                                     self._clean_group.checkedAction().data())
         else:
             self.saved_lbl.setText("Turned. Its text is the PDF's own - Re-OCR reads it instead")
-            QTimer.singleShot(5000, lambda: self.saved_lbl.setText(""))
+            QTimer.singleShot(5000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
 
     def reocr_page(self):
         if self.is_dirty():
