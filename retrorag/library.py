@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS documents (
     group_path TEXT DEFAULT '',      -- folder within a source tree (e.g. 'vice-3.8/src/vicii')
     link_id INTEGER REFERENCES links(id) ON DELETE SET NULL,   -- copied from this link (web page / site / repo)
     text_layer TEXT,                 -- a PDF's own text, JSON: pages with text, which are scans, made by (ingest.py)
+    lang TEXT DEFAULT '',            -- 'en', 'de'...; '?' = can't tell; '' = not looked at yet (language.py)
     added TEXT, text_updated TEXT, indexed TEXT,
     UNIQUE(system_id, path)
 );
@@ -244,6 +245,7 @@ class Document:
     group_path: str = ""
     link_id: int | None = None
     text_layer: str | None = None
+    lang: str | None = ""
     added: str = ""
     text_updated: str | None = None
     indexed: str | None = None
@@ -340,6 +342,8 @@ class Library:
                 c.execute("ALTER TABLE documents ADD COLUMN link_id INTEGER REFERENCES links(id) ON DELETE SET NULL")
             if "text_layer" not in dcols:     # ... or before RetroRAG noted where a PDF's text came from
                 c.execute("ALTER TABLE documents ADD COLUMN text_layer TEXT")
+            if "lang" not in dcols:           # ... or before documents had a language
+                c.execute("ALTER TABLE documents ADD COLUMN lang TEXT DEFAULT ''")
             c.execute("CREATE INDEX IF NOT EXISTS idx_docs_link ON documents(link_id)")
         self._rename_categories()
 

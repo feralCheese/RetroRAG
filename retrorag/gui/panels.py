@@ -106,6 +106,14 @@ class DocPanel(QWidget):
         self.notes = QPlainTextEdit(); self.notes.setFixedHeight(76)
         self.notes.setPlaceholderText("Notes are indexed too - e.g. 'Rev B board, PAL', 'errata on p.12'")
         f.addRow("Title", self.title); f.addRow("System", self.system_box); f.addRow("Category", self.category)
+        from ..language import LANGS
+        self.lang = QComboBox()
+        self.lang.addItem("Work it out from the text", "")
+        for code, nm in LANGS.items():
+            self.lang.addItem(nm, code)
+        self.lang.setToolTip("Search prefers your language (Settings → Library) over another language's copy of "
+                             "the same document")
+        f.addRow("Language", self.lang)
         f.addRow("Tags", self.tags)
         f.addRow("Source", self.source); f.addRow("Notes", self.notes)
         self.save_btn = QPushButton("Save details")
@@ -293,7 +301,8 @@ class DocPanel(QWidget):
             self.links_changed.emit()
 
     def _set_form_enabled(self, on: bool):
-        for w in (self.title, self.system_box, self.category, self.tags, self.source, self.notes, self.save_btn, self.more_btn,
+        for w in (self.title, self.system_box, self.category, self.lang, self.tags, self.source, self.notes, self.save_btn,
+                  self.more_btn,
                   self.rel_add, self.rel_suggest, self.rel_remove, self.rel_list, *self.buttons.values()):
             w.setEnabled(on)
 
@@ -321,6 +330,7 @@ class DocPanel(QWidget):
             self.refresh_systems()
         self.system_box.setCurrentIndex(max(0, self.system_box.findData(d.system_id)))
         self.tags.setText(d.tags); self.source.setText(d.source_url); self.notes.setPlainText(d.notes)
+        self.lang.setCurrentIndex(max(0, self.lang.findData(d.lang or "")))
         self._fill_info(d)
         self._fill_links(d)
         self.image_box.lib = self.lib
@@ -512,9 +522,11 @@ class DocPanel(QWidget):
             return
         new_sys = self.system_box.currentData() or self.doc.system_id
         new_cat = self.category.currentText().strip() or self.doc.category
+        lang = self.lang.currentData() or ""
         self.lib.update_document(self.doc.id, title=self.title.text().strip() or self.doc.title,
                                  tags=self.tags.text().strip(), source_url=self.source.text().strip(),
-                                 notes=self.notes.toPlainText().strip(), text_updated=now_iso())
+                                 notes=self.notes.toPlainText().strip(), text_updated=now_iso(),
+                                 lang=lang if lang or self.doc.lang != "?" else "?")
         if new_sys != self.doc.system_id or new_cat != self.doc.category:
             # files follow: systems/<system>/<category>/...
             self.lib.move_documents([self.doc.id], new_sys, new_cat, log=lambda m: None)

@@ -36,6 +36,7 @@ def create_app(library: str | Path):
         mode: str = "hybrid"
         include_peripherals: bool = True
         doc_id: int | None = None
+        language: str | None = None
 
     class NoteRequest(BaseModel):
         system: str
@@ -53,10 +54,10 @@ def create_app(library: str | Path):
     globals()["NoteRequest"] = NoteRequest
     globals()["CorrectionRequest"] = CorrectionRequest
 
-    def _search(query, system, category, limit, mode, include_peripherals=True, doc_id=None):
+    def _search(query, system, category, limit, mode, include_peripherals=True, doc_id=None, language=None):
         lib.reload_settings()
         res = S.search(lib, query, k=max(1, min(limit, 50)), system=system, category=category, mode=mode,
-                       include_peripherals=include_peripherals, doc_id=doc_id)
+                       include_peripherals=include_peripherals, doc_id=doc_id, language=language)
         S.log_search(lib, "rest", query, system, category, doc_id, res)
         return [r.to_dict() for r in res]
 
@@ -76,12 +77,15 @@ def create_app(library: str | Path):
                    limit: int = 8, mode: str = Query("hybrid", description="hybrid | keyword | semantic"),
                    include_peripherals: bool = Query(True, description="With a system: also search the "
                                                      "peripherals and expansions that work with it"),
-                   doc_id: int | None = Query(None, description="Search inside this one document only")):
-        return _search(q, system, category, limit, mode, include_peripherals, doc_id)
+                   doc_id: int | None = Query(None, description="Search inside this one document only"),
+                   language: str | None = Query(None, description="Prefer documents in this language, e.g. 'de' "
+                                                "(default: the library's)")):
+        return _search(q, system, category, limit, mode, include_peripherals, doc_id, language)
 
     @app.post("/search", operation_id="search_docs_post", summary="Search (JSON body)")
     def search_post(req: SearchRequest):
-        return _search(req.query, req.system, req.category, req.limit, req.mode, req.include_peripherals, req.doc_id)
+        return _search(req.query, req.system, req.category, req.limit, req.mode, req.include_peripherals, req.doc_id,
+                       req.language)
 
     @app.get("/systems", operation_id="list_systems",
              summary="List retro systems: variants, peripherals / expansions and the machines they work with, links")

@@ -29,8 +29,9 @@ KINDS: dict[str, tuple[str, str]] = {
     "revision_of": ("Newer revision of", "Superseded by"),
     "part_of": ("Part / chapter of", "Includes"),
     "on_image": ("On disk / tape image", "Disk / tape image holding"),
+    "translation_of": ("Translation of", "Translation of"),
 }
-SYMMETRIC = {"related"}
+SYMMETRIC = {"related", "translation_of"}
 
 
 class RelationError(ValueError):
@@ -331,5 +332,35 @@ def suggest(lib: Library, doc_id: int | None = None, limit: int = 50, min_score:
             kind, src, dst = _guess_kind(da, db)
             out[pair] = Suggestion(src, dst, kind, round(score, 2), reasons, docs[src].title, docs[dst].title,
                                    systems.get(docs[src].system_id, ""), systems.get(docs[dst].system_id, ""))
+    for s in _translation_pairs(lib, docs, systems, doc_id):
+        pair = (min(s.src, s.dst), max(s.src, s.dst))
+        if pair not in linked and pair not in dismissed:
+            out[pair] = s
     res = sorted(out.values(), key=lambda s: -s.score)
     return res[:limit]
+
+
+def _translation_pairs(lib: Library, docs: dict, systems: dict, doc_id: int | None) -> list[Suggestion]:
+    """The same document in two languages: same system, same title apart from the language ('Firststeps english',
+    'Firststeps german'). Each is linked to the one in the owner's language, or to the first if none is."""
+    from .language import base_title, name
+    groups: dict[tuple, list[Document]] = {}
+    for d in docs.values():
+        if d.lang and d.lang != "?" and base_title(d.title):
+            groups.setdefault((d.system_id, base_title(d.title)), []).append(d)
+    pref = lib.settings.language or "en"
+    out = []
+    for g in groups.values():
+        if len({d.lang for d in g}) < 2:
+            continue
+        g.sort(key=lambda d: (d.lang != pref, d.id))
+        hub = g[0]
+        for d in g[1:]:
+            if d.lang == hub.lang or (doc_id is not None and doc_id not in (d.id, hub.id)):
+                continue
+            a, b = min(d.id, hub.id), max(d.id, hub.id)
+            out.append(Suggestion(a, b, "translation_of", 20.0,
+                                  [f"the same title in {name(hub.lang)} and {name(d.lang)}"],
+                                  docs[a].title, docs[b].title, systems.get(docs[a].system_id, ""),
+                                  systems.get(docs[b].system_id, "")))
+    return out

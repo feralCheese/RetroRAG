@@ -116,6 +116,24 @@ Windows 11-style light and dark themes using the Segoe Fluent icon set. *View �
      - **Removing a family** keeps its variants; they move up a level.
    - **Peripherals and expansions:** see [Peripherals, notes and links](#peripherals-notes-and-links).
    - **Moving a misfiled document:** right-click → *Move to…* (another system, another category, or both), drag it onto another system or category in the tree, or change **System** or **Category** on the Document tab and click *Save details*. The file moves on disk together with its OCR text, corrections and links.
+   - **Tidy titles** (*Documents → Tidy titles…*): a document's title starts as its file name, and that's what the
+     AI cites. This lists the titles worth changing, each with a better one: for a file name like
+     `BBCUserGuide-1.00` or `520steServiceManual`, the title on the book's cover (the PDF's own title, the biggest
+     text on its first pages, or the tallest line OCR read); for web pages and forum threads saved under the same
+     name, each page's own heading or thread subject. Pick another from the list or type your own, untick any to
+     leave, and apply. The documents are re-indexed so search and the AI see the new titles.
+   - **Languages:** each document's language is worked out from its text when it's indexed (14 European languages);
+     set it by hand with **Language** on the Document tab. *Settings → Library → Your language* says which you read:
+     where the library has the same manual in more than one language, search gives yours first and the others only
+     after everything else, unless the question is in that language or asks for it. *Suggest links* offers
+     **Translation of** links between copies of a manual in different languages.
+   - **What's missing** (*System → What's missing…*, or the link on the Home page): a grid of every system and the
+     kinds of documentation the library has for it, counting its family's and variants' as search does, and a
+     document whose title says what it is ("circuit diagram", "Service Manual") as that kind wherever it's filed.
+     A red **–** is a gap that matters: a machine's user guide, programming reference, schematics or service
+     manual; a peripheral's manual or schematics. The last column counts the AI's searches about the system that
+     found little. *Copy to-do list* gives one line per system ("Acorn Electron: no schematics or service manual"),
+     to take to archive.org or a forum.
 3. **🔤 Run OCR** on scanned PDFs and images. PDFs with a text layer are extracted directly; only pages without
    text are OCR'd, and *Force OCR* re-does every page. If some pages have been OCR'd already (say with *Re-OCR
    page* in the editor), *Run OCR* reads just the pages still waiting and leaves the others, and any corrections,
@@ -154,6 +172,13 @@ Windows 11-style light and dark themes using the Segoe Fluent icon set. *View �
    - **The colours** behind flagged words show how sure Tesseract was (the number in the marker): **red** under 40% (a guess, usually wrong), **orange** 40–59%, **yellow** 60% up to the threshold (often right, but check it). Words above the threshold aren't flagged. In the retro theme, brighter means less sure. On the scan, faint red boxes are the words flagged when the page was read, the blue outline is the current line and orange is the current word. Rest the mouse on a flagged word to see how sure OCR was and the keys that deal with it.
    - **Accept words read clearly elsewhere** (*More* menu): a flagged word that OCR read with 90%+ confidence at least 3 times elsewhere in the same book is almost always right as read. This lists those words, each shown on the scan; untick any that look wrong and accept the rest in one go (Ctrl+Z undoes it). Some words are left for you: those with a look-alike spelling in the book (`CHRS` beside `CHR$`, `move.1` beside `move.l`), those with a lone digit among letters (`movem.1`), and those under 3 characters (dashes and dots often come out as "we" or "on"). On the books it was tried on, it cleared about 1 flag in 8.
    - **Delete dots, dashes and stars read as words** (*More* menu): dotted and dashed rules, rows of stars, bullets and quote marks often come back from OCR as "words" like `eee`, `cece` or `IKK`. Their boxes on the scan give them away: they're far flatter or shorter than the page's text. This lists them, each shown on the scan. Untick any that are real text and delete the rest in one go; a line left empty goes too, and Ctrl+Z undoes it. Leader dots (which can end in a page number), and single letters next to a sign like `N=`, are left alone. On the books it was tried on, this was another 1 flag in 8.
+   - **Fix numbers read with letters** (*More* menu): OCR often reads a digit in an address or number as the letter
+     it looks like: `$D4l8` for `$D418`, `$FFOB` for `$FF0B`, `53O80` for `53080`, `SD020` for `$D020`. Inside a
+     number such a letter can only be a misread, flagged or not, so this finds them all on the OCR'd pages (only
+     flagged ones in a PDF's own text) and lists each with its fix and where it is on the scan. Double-click a fix
+     to change it, untick any that are right as they are, and fix the rest in one go; Ctrl+Z undoes it. Part
+     numbers like `Z80` or `74LS00`, words like `&base` in C code, and plurals like `$80s` are left alone. A
+     Commodore reference book here had 118 of them.
    - **Flagged "words" in drawings:** in schematics, Tesseract sometimes reads part of the drawing (a chip outline, a wire, a pin box) as a short word, e.g. `{?Fs|46?}` with a box covering a whole IC. That's not text, so delete it: **Ctrl+Del** removes the flagged word at the cursor and jumps to the next one. *More → Remove drawing shapes read as words* clears a whole page. New OCR runs skip these shapes automatically (Settings → OCR → *Ignore drawing shapes…*). The rule of thumb: if it's real text, fix it and press Ctrl+Enter; if it's part of a drawing, Ctrl+Del.
    - **Diagram noise:** *More → Delete garbage lines on this page* removes lines that are mostly OCR junk from diagrams and schematics. Ctrl+Z undoes it.
    - A **●** on the editor tab means unsaved changes. *Save* (Ctrl+S) shows **✓ Saved**.
@@ -317,7 +342,7 @@ server's tools up front: for RetroRAG, the first few alphabetically, which leave
 instructions name the tools to start with and show the call (`await tools.retrorag.search_docs({ query, system })`),
 so a capable model goes straight to them. A weak one may still go looking first.
 
-MCP tools: `search_docs(query, system?, category?, limit, mode, include_peripherals, doc_id?)`, `list_systems`
+MCP tools: `search_docs(query, system?, category?, limit, mode, include_peripherals, doc_id?, language?)`, `list_systems`
 (with each system's variants, peripherals and links), `list_documents`,
 `read_document(doc_id, page_from?, page_to?, printed?)`, `get_outline(doc_id)`, `view_page(doc_id, page?, region?,
 printed?)`, `get_related(doc_id)`, `get_context(chunk_id)`, `add_note(system, title, text, tags?)` for when you ask
@@ -351,6 +376,17 @@ Home page says how many recent ones did. That's a list of what the library is mi
 uses differently (*trapdoor* where the manuals say *expansion port*: worth a note or an alias), or OCR to fix.
 Double-click a search to try it in Search test. The last 5,000 searches are kept, nothing leaves the PC, and the
 same window has a box to turn the log off.
+
+**Source code doesn't crowd out the manuals.** An emulator's or OS's source tree can be most of a library's text,
+and its comments match almost any question. Search gives at most 2 source-code hits among the rest, unless the
+question is about code (a name like `sid_write()` or `vicii.c`, or words like *source*, *emulator* or
+*implementation*), or asks for the *Source*
+category or one document. The AI is told how to ask for more.
+
+**Other languages.** A document in another language is marked so in search hits and `list_documents` (`language:
+"German"`). Where the library has the same manual in more than one language, the copy in the reader's language
+(*Settings → Library → Your language*, or the question's own) comes first. `search_docs(..., language="de")` (and
+REST's `language`) asks for German first instead.
 
 **What the AI is told about OCR text.** Words OCR was unsure of reach the AI marked `[?]` (`$D4l8[?]`), in search
 results, `read_document` and `get_context`, with a note to check numbers, addresses and names that matter against
@@ -510,6 +546,9 @@ Add `--library <folder>` to any command to use a library other than the last-ope
 - OCR quality depends on the scan. Schematics and pinout diagrams are mostly graphics, so add **notes and tags**
   to those documents: they're indexed and searchable. An AI that can see pictures can also look at them with
   `view_page`.
+- A document's language is worked out from common words, so it needs a few lines of text: pictures, schematics
+  and code have none. A German manual OCR'd as English comes out with words like `fiir` for `für`, which still
+  reads as German but is poor to search: add `deu` in Tesseract and OCR it again with `eng+deu` (Settings → OCR).
 - Category guesses come from file names, types and a quick look at pictures. A scanned page saved as a colour
   photo can be taken for a photo, and a PDF whose name doesn't say what it is goes to *User Guides & Manuals*:
   change it in *Add files*, or move it later.

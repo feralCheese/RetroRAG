@@ -386,6 +386,14 @@ class SettingsDialog(QDialog):
         self.extract_zip = QCheckBox("Unpack archives and compressed files (.zip, .tar.gz, .gz…) when adding")
         self.extract_zip.setChecked(st.extract_archives)
         f.addRow(self.extract_zip)
+        from ..language import LANGS
+        self.read_lang = QComboBox()
+        for code, nm in LANGS.items():
+            self.read_lang.addItem(nm, code)
+        self.read_lang.setCurrentIndex(max(0, self.read_lang.findData(st.language or "en")))
+        self.read_lang.setToolTip("Where the library has a document in several languages, search gives the AI "
+                                  "this one first")
+        f.addRow("Your language", self.read_lang)
 
         # --- OCR
         w = QWidget(); f = QFormLayout(w); tabs.addTab(w, "OCR")
@@ -583,6 +591,7 @@ class SettingsDialog(QDialog):
 
     def _collect(self, st: LibrarySettings) -> LibrarySettings:
         st.extract_archives = self.extract_zip.isChecked()
+        st.language = self.read_lang.currentData() or "en"
         st.tesseract_path = self.tess.text().strip()
         st.ocr_language = self.lang.text().strip() or "eng"
         st.low_conf_threshold = self.thresh.value()

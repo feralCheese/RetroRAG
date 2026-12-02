@@ -13,6 +13,7 @@ from mcp.server.mcpserver import Image
 from mcp_types import TextContent
 
 from .library import Library
+from . import language as L
 from . import search as S
 
 INSTRUCTIONS = """RetroRAG is a reference library of documentation for retro computers and consoles: user guides,
@@ -26,6 +27,12 @@ Start here, for any question about a retro machine, its hardware or its software
    or photo. In a long manual, `search_docs(query, doc_id=...)` searches inside it and `get_outline(doc_id)` lists
    its contents with page numbers.
 3. Answer from what you read, citing 'System / Document, page N'. If the library doesn't cover it, say so.
+Source code (emulators, firmware, system software) is searched too, but a search that isn't about code gets at
+most 2 source-code hits, so manuals aren't crowded out. To search the code itself, pass category "Source" or name
+the function or file ("sid_store", "vicii.c").
+Some manuals are in the library in several languages. A hit from another language's copy of a document it also has
+in the owner's language comes after the others; a document in another language says so (`language: "German"`).
+Pass language="de" to prefer German documents.
 Page numbers are the PDF's. Where a book's printed page numbers differ, hits and page headers also give the
 printed one (`printed_page`, "[page 39, printed 37]"); a book's own contents or index ("see page 37") uses printed
 numbers, so pass printed=true to read_document / view_page to go by them.
@@ -111,7 +118,7 @@ def build_server(library: str | Path):
     @mcp.tool()
     def search_docs(query: str, system: str | None = None, category: str | None = None,
                     limit: int = 8, mode: str = "hybrid", include_peripherals: bool = True,
-                    doc_id: int | None = None) -> list[dict]:
+                    doc_id: int | None = None, language: str | None = None) -> list[dict]:
         """Search the RetroRAG library: manuals, programming references, schematics, pinouts, datasheets,
         service docs, source code and the owner's notes for retro computers and consoles. Start here for any
         question about a retro machine or its hardware, then read_document around a hit.
@@ -121,17 +128,19 @@ def build_server(library: str | Path):
             system: optional system name or alias to restrict to (see list_systems), e.g. "C64".
             category: optional category, e.g. "Programming Reference", "Schematics", "Pinouts", "Chip Datasheets",
                       "User Guides & Manuals", "Service & Repair", "Photos", "Source", "Firmware & ROMs",
-                      "Disk & Tape Images", "My Notes".
+                      "Disk & Tape Images", "My Notes". Without one, at most 2 hits are source code unless
+                      the query is about code; "Source" searches the code alone.
             limit: number of passages to return (1-30).
             mode: "hybrid" (default), "keyword" (exact terms, good for register names / addresses) or "semantic".
             include_peripherals: with a system, also search the peripherals and expansions that work with it
                       (default true; their hits say `peripheral_for`).
             doc_id: search inside this one document only, e.g. to find a register or command in a long manual.
+            language: prefer documents in this language, e.g. "de" or "German" (default: the owner's).
         Words OCR wasn't sure of are marked [?] in a hit's text.
         """
         lib.reload_settings()
         res = S.search(lib, query, k=max(1, min(limit, 30)), system=system, category=category, mode=mode,
-                       include_peripherals=include_peripherals, doc_id=doc_id)
+                       include_peripherals=include_peripherals, doc_id=doc_id, language=language)
         S.log_search(lib, "mcp", query, system, category, doc_id, res)
         return [r.to_ai() for r in res]
 
@@ -155,7 +164,8 @@ def build_server(library: str | Path):
                  "kind": d.kind, "pages": d.pages, "file": Path(d.path).name, "folder": d.group_path,
                  "ocr": d.text_status in ("ocr", "reviewed"), "sha1": d.sha1 if d.kind == "binary" else None,
                  **({"proofread": d.text_status == "reviewed"} if d.text_status in ("ocr", "reviewed") else {}),
-                 **({"pages_not_ocrd": True} if d.needs_ocr else {})}
+                 **({"pages_not_ocrd": True} if d.needs_ocr else {}),
+                 **({"language": L.name(d.lang)} if d.lang and d.lang != "?" else {})}
                 for d in docs]
 
     @mcp.tool()

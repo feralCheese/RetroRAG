@@ -23,6 +23,9 @@ def doc_header(lib: Library, d: Document, s: System | None) -> str:
              f"Category: {d.category}",
              f"File: {Path(d.path).name}" + (f"  (in {d.group_path})" if d.group_path else ""),
              f"Type: {d.kind}" + (f", {d.pages} pages" if d.pages else "")]
+    if d.lang and d.lang not in ("?", "en"):
+        from .language import name
+        lines.append(f"Language: {name(d.lang)}")
     if s and (s.manufacturer or s.year or s.cpu):
         lines.append("System details: " + ", ".join(x for x in (s.manufacturer, s.year, s.cpu) if x))
     from .config import NOTES_CATEGORY
@@ -71,6 +74,12 @@ def embed_context(title: str, system: str, heading: str, text: str) -> str:
 
 
 def index_document(lib: Library, d: Document) -> int:
+    if d.lang in ("", "?", None):               # not looked at, or couldn't tell (maybe there's text now)
+        from .language import doc_language
+        lang = doc_language(lib, d)
+        if lang != (d.lang or ""):
+            lib.update_document(d.id, lang=lang)
+            d = lib.document(d.id)
     s = lib.system(d.system_id)
     chunks = chunk_document(lib, d)
     sys_kw = " ".join(x for x in ((s.name, s.aliases.replace(",", " ")) if s else ()) if x)
@@ -267,6 +276,11 @@ def build_index(lib: Library, doc_ids: list[int] | None = None, *, rebuild_all: 
     _refresh_media_cards(lib, log)
     _reread_pdf_text(lib, log)
     _describe_text_layers(lib, log)
+    try:
+        from .language import detect_missing
+        detect_missing(lib, log)
+    except Exception as e:
+        log(f"Could not tell documents' languages: {e}")
     sig = lib.settings.embed_signature()
     old_sig = lib.get_meta("embed_signature", "")
     c = lib.conn()

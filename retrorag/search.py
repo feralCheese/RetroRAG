@@ -14,6 +14,25 @@ from .textutil import COMMENT_LINE_RE, MARKER_RE, normalise_query_hex, split_pag
 STOP = set("a an and are as at be by for from has have how i in is it its of on or that the this to was what "
            "when where which who why will with does do can you me my".split())
 
+# Source code (emulators, firmware, system software) can be most of a library: an emulator's source tree has
+# thousands of files that mention 'keyboard', 'reset' or 'SID'. A search that isn't about code gets at most
+# SOURCE_SHARE source-code hits, unless nothing else matches; asking for category "Source" lifts it.
+SOURCE = "Source"
+SOURCE_SHARE = 2
+_CODE_WORDS = set("source code coding function functions implementation implemented implement implements emulator "
+                  "emulators emulation emulate emulates vice mame compile compiled compiler compiling build makefile "
+                  "cmake struct macro variable class method header headers repository repo commit patch "
+                  "library api callback".split())
+_CODE_RE = re.compile(r"\w_\w|\(\)|::|->|#\s*(?:include|define|ifn?def)\b|"
+                      r"\w\.(?:c|h|cc|cpp|hpp|asm|py|js|rs|java|inc|cmake|txt)\b|\b[a-z]+[A-Z]\w*")
+
+
+def about_code(query: str) -> bool:
+    """Does the search look like it's about code: 'how does VICE emulate the SID', 'sid_store', 'vicii.c',
+    'setRegister()'?"""
+    q = query or ""
+    return bool(_CODE_RE.search(q)) or any(w in _CODE_WORDS for w in re.findall(r"[a-z]+", q.lower()))
+
 
 @dataclass
 class Result:
@@ -31,6 +50,7 @@ class Result:
     matched: str = ""   # 'keyword', 'semantic' or 'both'
     ocr: str = ""       # for OCR text: 'proofread' or 'not proofread'
     printed: str = ""   # the page number printed on the page, where it isn't the PDF page number
+    language: str = ""  # the document's language, where it isn't the one searched in ('German')
     related: list = None   # links of the hit's document: [{doc_id, title, relation, note}]
     peripheral_for: list = None   # the hit is from a peripheral / expansion of these machines
 
@@ -49,6 +69,7 @@ class Result:
         return {"citation": self.citation(), "doc_id": self.doc_id, "chunk_id": self.chunk_id, "page": self.page,
                 "section": self.heading, "category": self.category, "kind": self.kind, "text": self.text,
                 **({"printed_page": self.printed} if self.printed else {}),
+                **({"language": self.language} if self.language else {}),
                 **({"ocr": self.ocr} if self.ocr else {}),
                 **({"peripheral_for": self.peripheral_for} if self.peripheral_for else {}),
                 **({"related": self.related} if self.related else {})}
@@ -131,11 +152,17 @@ def _filters(lib: Library, system: str | None, category: str | None, kinds: list
 
 def search(lib: Library, query: str, k: int = 8, system: str | None = None, category: str | None = None,
            kinds: list[str] | None = None, mode: str = "hybrid", per_doc: int = 3,
-           include_peripherals: bool = True, doc_id: int | None = None) -> list[Result]:
+           include_peripherals: bool = True, doc_id: int | None = None, language: str | None = None) -> list[Result]:
     """mode: hybrid | keyword | semantic. With a system, include_peripherals also searches the peripherals and
     expansions that work with it (each such hit says which machines it's a peripheral for). doc_id searches inside
-    that one document. Words OCR wasn't sure of are marked [?] in the hits' text."""
+    that one document. Words OCR wasn't sure of are marked [?] in the hits' text. A search that isn't about code
+    and doesn't ask for a category gets at most SOURCE_SHARE source-code hits while other documents match.
+    language ('de'): the language wanted - by default the search's own if it clearly has one, else the library's.
+    A hit from a document the library also has in that language comes after the others."""
+    from . import language as L
     where, params = _filters(lib, system, category, kinds, include_peripherals, doc_id)
+    source_cap = None if (category or doc_id or kinds or about_code(query)) else SOURCE_SHARE
+    prefer = L.code_for(language) or L.query_language(query) or lib.settings.language or "en"
     if doc_id:
         per_doc = k
     c = lib.conn()
@@ -184,12 +211,29 @@ def search(lib: Library, query: str, k: int = 8, system: str | None = None, cate
         if sid not in host_cache:
             host_cache[sid] = [h.name for h in lib.effective_hosts(sid)]
         return host_cache[sid]
-    for cid in order:
-        r = c.execute("""SELECT c.id, c.doc_id, c.text, c.page, c.heading, d.title, d.category, d.path, d.kind,
-                                s.name AS sysname, d.system_id, d.text_status, d.flagged
-                                FROM chunks c JOIN documents d ON d.id=c.doc_id
-                                JOIN systems s ON s.id=d.system_id WHERE c.id=?""", (cid,)).fetchone()
-        if not r or per.get(r["doc_id"], 0) >= per_doc:
+    held: list = []               # source-code hits over the share, used only if nothing else is left
+
+    def rows():
+        for cid in order:
+            r = c.execute("""SELECT c.id, c.doc_id, c.text, c.page, c.heading, d.title, d.category, d.path, d.kind,
+                                    s.name AS sysname, d.system_id, d.text_status, d.flagged, d.lang
+                                    FROM chunks c JOIN documents d ON d.id=c.doc_id
+                                    JOIN systems s ON s.id=d.system_id WHERE c.id=?""", (cid,)).fetchone()
+            if not r:
+                continue
+            if source_cap is not None and r["category"] == SOURCE and \
+                    sum(x.category == SOURCE for x in results) >= source_cap:
+                held.append(r)
+                continue
+            if not doc_id and L.held_back(lib, r["doc_id"], r["lang"] or "", prefer):
+                held.append(r)          # the Italian copy of a manual the library has in English
+                continue
+            yield r
+        yield from held
+
+    for r in rows():
+        cid = r["id"]
+        if per.get(r["doc_id"], 0) >= per_doc:
             continue
         per[r["doc_id"]] = per.get(r["doc_id"], 0) + 1
         m = how[cid]
@@ -198,6 +242,8 @@ def search(lib: Library, query: str, k: int = 8, system: str | None = None, cate
                               r["path"], r["kind"], "both" if len(m) > 1 else next(iter(m))))
         results[-1].peripheral_for = hosts_of(r["system_id"])
         results[-1].ocr = {"ocr": "not proofread", "reviewed": "proofread"}.get(r["text_status"], "")
+        if r["lang"] and r["lang"] not in ("?", prefer):
+            results[-1].language = L.name(r["lang"])
         if r["kind"] == "pdf" and r["page"] is not None:
             results[-1].printed = printed_label(lib, r["doc_id"], r["page"])
         if r["flagged"] and r["page"] is not None:
@@ -253,6 +299,19 @@ def log_search(lib: Library, origin: str, query: str, system: str | None, catego
             lib.log_search(origin, query.strip(), system, category, doc_id, len(results), coverage(query, results))
     except Exception:
         pass
+
+
+def search_groups(rows: list[dict]) -> list[dict]:
+    """The same search (same words, system and document) once, newest first, with how often and how it last went."""
+    out: dict[tuple, dict] = {}
+    for r in rows:                                     # rows come newest first
+        key = (" ".join(r["query"].casefold().split()), r["system"] or "", r["doc_id"])
+        g = out.get(key)
+        if g is None:
+            out[key] = dict(r, times=1)
+        else:
+            g["times"] += 1
+    return list(out.values())
 
 
 def found_little(row: dict) -> bool:

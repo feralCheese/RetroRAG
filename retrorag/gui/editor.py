@@ -478,6 +478,9 @@ class ProofEditor(QWidget):
         mm.addAction("Delete dots, dashes and stars read as words…", self.delete_stray_marks).setToolTip(
             "Delete in one go the flagged 'words' whose box on the scan is far too flat or short for text - dotted "
             "rules, rows of stars, bullets - after a look at the list")
+        mm.addAction("Fix numbers read with letters…", self.fix_numbers).setToolTip(
+            "Fix in one go addresses and numbers OCR read with a look-alike letter for a digit - $D4l8 for $D418, "
+            "$FFOB for $FF0B, SD020 for $D020 - after a look at the list")
         mm.addAction("Accept all flagged words on this page", self.accept_page)
         mm.addAction("Accept all flagged words in document…", self.accept_all)
         mm.addSeparator()
@@ -975,6 +978,48 @@ class ProofEditor(QWidget):
             c.insertText(new)
         c.endEditBlock()
         self.saved_lbl.setText(f"Deleted {n:,} mark{'s' if n != 1 else ''} - Save to keep the change")
+        QTimer.singleShot(6000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
+
+    def fix_numbers(self):
+        """Fix, after a look at the list, addresses and numbers OCR read with a letter for a digit ($D4l8)."""
+        from PySide6.QtWidgets import QApplication, QDialog
+        from ..proofing import misread_numbers
+        from .confirm_words import ConfirmWordsDialog
+        if self.text.isReadOnly():
+            return
+        text = self.text.toPlainText()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            cands = misread_numbers(text, self.ocr, self.threshold)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not cands:
+            QMessageBox.information(self, "Fix numbers read with letters",
+                                    "No address or number here has a letter read for a digit ($D4l8, $FFOB, SD020)"
+                                    + ("." if self.ocr else " among the flagged words (its other text is the PDF's "
+                                       "own, so it wasn't misread)."))
+            return
+
+        def page_image(n):
+            return self._img_cache.get(n) or render_page(self.lib, self.doc, n, dpi=150)
+
+        dlg = ConfirmWordsDialog(self, cands, page_image, (self.ocr or {}).get("pages", {}), mode="fix")
+        if dlg.exec() != QDialog.Accepted or self.text.toPlainText() != text:
+            return
+        fixes = dlg.fixes()
+        edits = sorted(((a, b, new.replace(c.fix, fixes[c.word], 1)) for c in cands if c.word in fixes
+                        for a, b, new in c.edits), reverse=True)
+        if not edits:
+            return
+        c = QTextCursor(self.text.document())       # not the user's cursor: theirs stays where it was
+        c.beginEditBlock()
+        for a, b, new in edits:                     # last first, so the earlier positions still hold
+            c.setPosition(a)
+            c.setPosition(b, QTextCursor.KeepAnchor)
+            c.insertText(new)
+        c.endEditBlock()
+        n = len(edits)
+        self.saved_lbl.setText(f"Fixed {n:,} number{'s' if n != 1 else ''} - Save to keep the change")
         QTimer.singleShot(6000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
 
     def accept_all(self):

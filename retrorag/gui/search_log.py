@@ -9,21 +9,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDial
                                QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout)
 
 from ..search import LITTLE, found_little
+from ..search import search_groups as groups
 
 COLS = ("Searched for", "System", "Times", "Last", "Found", "Best hit")
-
-
-def groups(rows: list[dict]) -> list[dict]:
-    """The same search (same words, system and document) once, newest first, with how often and how it last went."""
-    out: dict[tuple, dict] = {}
-    for r in rows:                                     # rows come newest first
-        key = (" ".join(r["query"].casefold().split()), r["system"] or "", r["doc_id"])
-        g = out.get(key)
-        if g is None:
-            out[key] = dict(r, times=1)
-        else:
-            g["times"] += 1
-    return list(out.values())
 
 
 def _when(iso: str) -> str:

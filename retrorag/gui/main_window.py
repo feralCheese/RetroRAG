@@ -249,11 +249,17 @@ class MainWindow(QMainWindow):
         m.addAction(self.a_add_note)
         m.addAction(self.a_add_link)
         m.addAction("Links…", lambda: self.show_links())
+        m.addSeparator()
+        m.addAction("What's missing…", self.show_coverage).setToolTip(
+            "Which kinds of documentation each system has, and the gaps that matter")
         m = mb.addMenu("&Documents")
         for a in (self.a_add_files, self.a_add_folder, self.a_ocr):
             m.addAction(a)
         m.addAction("Force OCR on selected (all pages)", lambda: self.ocr_docs(self.selected_doc_ids(), force=True))
         m.addAction("Remove selected documents…", self.remove_selected_docs)
+        m.addSeparator()
+        m.addAction("Tidy titles…", self.tidy_titles).setToolTip(
+            "Better titles for documents named after their files, or sharing one title")
         m.addSeparator()
         a = m.addAction("Create disk / tape image…", lambda: self.create_image_dialog())
         a.setShortcut(QKeySequence("Ctrl+Shift+D"))
@@ -460,6 +466,15 @@ class MainWindow(QMainWindow):
             srv += (f" &nbsp;<a href='goto:searchlog' style='color:{t['accent']};text-decoration:none'>{little} of the "
                     f"AI's recent searches found little ›</a>")
         mode = "Portable" if is_portable() else "Installed"
+        from .. import coverage as C
+        try:
+            gaps, n_sys = C.summary(C.rows(self.lib))
+        except Exception:
+            gaps, n_sys = 0, 0
+        cov = ((bad if gaps else ok)(f"{gaps} of {n_sys} systems are missing documentation that matters (a manual, "
+                                     f"programming reference, schematics or service manual) &nbsp;"
+                                     f"<a href='goto:coverage' style='color:{t['accent']};text-decoration:none'>"
+                                     f"What's missing ›</a>") if n_sys else "")
 
         fixes = self.lib.open_correction_counts()
         n_tiles = 6 + bool(st["links"]) + bool(fixes)
@@ -513,7 +528,8 @@ class MainWindow(QMainWindow):
 <table cellspacing=0 cellpadding=3 style='margin-top:6px'>
 <tr><td style='color:{t['muted']};padding-right:14px'>OCR</td><td>{tess}</td></tr>
 <tr><td style='color:{t['muted']};padding-right:14px'>Embeddings</td><td>{emb}</td></tr>
-<tr><td style='color:{t['muted']};padding-right:14px'>AI access</td><td>{srv}</td></tr></table>
+<tr><td style='color:{t['muted']};padding-right:14px'>AI access</td><td>{srv}</td></tr>
+{f"<tr><td style='color:{t['muted']};padding-right:14px'>Coverage</td><td>{cov}</td></tr>" if cov else ""}</table>
 <p style='font-size:{t['h2']};font-weight:{t['bold']};margin-top:18px'>Getting started</p>
 <table cellspacing=0 cellpadding=0>{steps}</table>
 <p style='color:{t['muted']};margin-top:14px'><b>Add note</b> (Ctrl+Shift+M) keeps your own findings about a
@@ -541,11 +557,21 @@ read a drawing.</p>
             self.review_ai_fixes()
         elif s == "goto:searchlog":
             self.show_search_log()
+        elif s == "goto:coverage":
+            self.show_coverage()
         elif s.startswith("goto:"):
             self.goto_problem(s[5:])
         else:
             from PySide6.QtGui import QDesktopServices
             QDesktopServices.openUrl(url)
+
+    def show_coverage(self):
+        from .coverage_dialog import CoverageDialog
+        dlg = CoverageDialog(self, self.lib)
+        dlg.show_system.connect(self.select_system)
+        dlg.show_searches.connect(self.show_search_log)
+        dlg.show()
+        self._coverage_dlg = dlg
 
     def show_search_log(self):
         from .search_log import SearchLogDialog
@@ -1646,6 +1672,31 @@ read a drawing.</p>
             reveal(self.lib.abspath(d.path))
         elif action == "remove":
             self.remove_docs([doc_id])
+
+    def tidy_titles(self):
+        """Titles that read like file names, or that many documents share, with better ones to choose (titles.py)."""
+        from .. import titles as T
+        from .titles_dialog import TitlesDialog
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            sugs = T.suggestions(self.lib)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not sugs:
+            QMessageBox.information(self, "Tidy titles", "No titles to tidy: none read like file names, and no two "
+                                    "documents of a system share one.")
+            return
+        dlg = TitlesDialog(self, self.lib, sugs)
+        dlg.show_doc.connect(self.select_doc)
+
+        def done(n):
+            self.refresh_all()
+            if n:
+                self.schedule_index()
+            self.statusBar().showMessage(f"{n} title(s) changed." if n else "No titles changed.", 8000)
+        dlg.applied.connect(done)
+        dlg.show()
+        self._titles_dlg = dlg
 
     def _all_pictures(self, ids: list[int]) -> bool:
         q = ",".join("?" * len(ids))
