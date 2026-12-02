@@ -444,6 +444,10 @@ class ProofEditor(QWidget):
         more.setText("More")
         more.setPopupMode(QToolButton.InstantPopup)
         mm = QMenu(more)
+        mm.setToolTipsVisible(True)
+        mm.addAction("Accept words read clearly elsewhere…", self.accept_clear_words).setToolTip(
+            "Accept in one go the flagged words OCR read clearly (90%+) at least 3 times elsewhere in this book - "
+            "after a look at the list")
         mm.addAction("Accept all flagged words on this page", self.accept_page)
         mm.addAction("Accept all flagged words in document…", self.accept_all)
         mm.addSeparator()
@@ -782,6 +786,48 @@ class ProofEditor(QWidget):
         seg = self.text.toPlainText()[lo:hi]
         if MARKER_RE.search(seg):
             self._replace_range(lo, hi, strip_markers(seg))
+
+    def accept_clear_words(self):
+        """Accept, after a look at the list, the flagged words OCR read clearly elsewhere in the book (..proofing)."""
+        from PySide6.QtWidgets import QApplication, QDialog
+        from ..proofing import accept_spans, confirmable
+        from .confirm_words import ConfirmWordsDialog
+        title = "Accept words read clearly elsewhere"
+        if self.text.isReadOnly():
+            return
+        text = self.text.toPlainText()
+        if not MARKER_RE.search(text):
+            QMessageBox.information(self, title, "There are no flagged words left in this document.")
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            cands = confirmable(text, self.ocr, self.threshold)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not cands:
+            QMessageBox.information(self, title, "None of the flagged words was read clearly (90%+) at least 3 times "
+                                    "elsewhere in this book, so there's nothing to accept in one go. F3 takes you "
+                                    "through them one by one.")
+            return
+
+        def page_image(n):
+            return self._img_cache.get(n) or render_page(self.lib, self.doc, n, dpi=150)
+
+        dlg = ConfirmWordsDialog(self, cands, page_image, self.ocr.get("pages", {}))
+        if dlg.exec() != QDialog.Accepted:
+            return
+        spans = accept_spans(self.text.toPlainText(), dlg.words())
+        if not spans:
+            return
+        c = QTextCursor(self.text.document())       # not the user's cursor: theirs stays on the same word
+        c.beginEditBlock()
+        for a, b, word in reversed(spans):
+            c.setPosition(a)
+            c.setPosition(b, QTextCursor.KeepAnchor)
+            c.insertText(word)
+        c.endEditBlock()
+        self.saved_lbl.setText(f"Accepted {len(spans):,} word{'s' if len(spans) != 1 else ''} - Save to keep them")
+        QTimer.singleShot(6000, lambda: self.saved_lbl.setText(""))
 
     def accept_all(self):
         n = count_markers(self.text.toPlainText())

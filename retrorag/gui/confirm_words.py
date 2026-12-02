@@ -1,0 +1,189 @@
+"""Review list for accepting, in one go, flagged words the OCR read clearly elsewhere in the book (see ..proofing)."""
+from __future__ import annotations
+
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView,
+                               QLabel, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+
+from ..proofing import CLEAR, MIN_CLEAR, Candidate
+from . import theme
+
+PREVIEW_W = 380
+
+
+class ConfirmWordsDialog(QDialog):
+    def __init__(self, parent, cands: list[Candidate], render, ocr_pages: dict):
+        """render(page) -> PIL image of that page, or None; ocr_pages: the OCR record's pages (their pixel sizes)."""
+        super().__init__(parent)
+        self.setWindowTitle("Accept words read clearly elsewhere")
+        self.cands = cands
+        self._render = render
+        self._pages = ocr_pages or {}
+        self._imgs: dict = {}
+        lay = QVBoxLayout(self)
+        intro = QLabel(f"These flagged words were read with {CLEAR}%+ confidence at least {MIN_CLEAR} times elsewhere "
+                       "in this book, and nothing that looks like them (l and 1, S and $, O and 0…) appears in it, so "
+                       "they're very likely right as read. Click a word to see it on the scan, untick any that look "
+                       "wrong, then accept the rest. Ctrl+Z undoes it.")
+        intro.setWordWrap(True)
+        lay.addWidget(intro)
+
+        body = QHBoxLayout()
+        self.table = QTableWidget(len(cands), 4)
+        self.table.setHorizontalHeaderLabels(["Word", "Flagged", "Read clearly", "Lowest %"])
+        self.table.verticalHeader().hide()
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        self.table.blockSignals(True)
+        for r, c in enumerate(cands):
+            it = QTableWidgetItem(c.word)
+            it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            it.setCheckState(Qt.Checked)
+            it.setData(Qt.UserRole, r)
+            it.setFont(theme.mono_font(10))
+            self.table.setItem(r, 0, it)
+            for col, v in ((1, c.flagged), (2, c.clear), (3, c.lowest)):
+                x = QTableWidgetItem()
+                x.setData(Qt.DisplayRole, v)
+                x.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+                x.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.table.setItem(r, col, x)
+        self.table.blockSignals(False)
+        self.table.setSortingEnabled(True)
+        self.table.sortItems(1, Qt.DescendingOrder)
+        body.addWidget(self.table, 1)
+
+        right = QVBoxLayout()
+        self.spots = QWidget()
+        self.spots_lay = QVBoxLayout(self.spots)
+        self.spots_lay.setContentsMargins(0, 0, 0, 0)
+        self.spots_lay.setAlignment(Qt.AlignTop)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.spots)
+        scroll.setMinimumWidth(PREVIEW_W + 30)
+        right.addWidget(scroll, 1)
+        body.addLayout(right)
+        lay.addLayout(body, 1)
+
+        row = QHBoxLayout()
+        for text, state in (("Tick all", Qt.Checked), ("Untick all", Qt.Unchecked)):
+            b = QPushButton(text)
+            b.clicked.connect(lambda _=False, s=state: self._tick_all(s))
+            row.addWidget(b)
+        row.addStretch(1)
+        self.bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.ok = self.bb.button(QDialogButtonBox.Ok)
+        self.ok.setObjectName("primary")
+        self.bb.accepted.connect(self.accept)
+        self.bb.rejected.connect(self.reject)
+        row.addWidget(self.bb)
+        lay.addLayout(row)
+
+        self.table.itemChanged.connect(lambda _it: self._update_ok())
+        self.table.currentCellChanged.connect(lambda r, *_: self._show(r))
+        self._update_ok()
+        self.resize(900, 620)
+        if cands:
+            self.table.setCurrentCell(0, 0)
+
+    # ------------------------------------------------------------------
+    def _cand(self, row: int) -> Candidate | None:
+        it = self.table.item(row, 0)
+        return self.cands[it.data(Qt.UserRole)] if it is not None else None
+
+    def words(self) -> set[str]:
+        """The ticked words."""
+        return {self._cand(r).word for r in range(self.table.rowCount())
+                if self.table.item(r, 0).checkState() == Qt.Checked}
+
+    def _tick_all(self, state) -> None:
+        self.table.blockSignals(True)
+        for r in range(self.table.rowCount()):
+            self.table.item(r, 0).setCheckState(state)
+        self.table.blockSignals(False)
+        self._update_ok()
+
+    def _update_ok(self) -> None:
+        ticked = [self._cand(r) for r in range(self.table.rowCount())
+                  if self.table.item(r, 0).checkState() == Qt.Checked]
+        n = sum(c.flagged for c in ticked)
+        self.ok.setText(f"Accept {n:,} word{'s' if n != 1 else ''}")
+        self.ok.setEnabled(n > 0)
+
+    def _page(self, n: int):
+        if n not in self._imgs:
+            if len(self._imgs) > 6:
+                self._imgs.pop(next(iter(self._imgs)))
+            try:
+                self._imgs[n] = self._render(n)
+            except Exception:
+                self._imgs[n] = None
+        return self._imgs[n]
+
+    def _show(self, row: int) -> None:
+        while self.spots_lay.count():
+            w = self.spots_lay.takeAt(0).widget()
+            if w:
+                w.hide()                 # gone at once, not when Qt gets round to deleting it
+                w.deleteLater()
+        c = self._cand(row)
+        if c is None:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            shown = 0
+            for page, box in c.spots:
+                pm = self._crop(page, box)
+                if pm is None:
+                    continue
+                cap = QLabel(f"Page {page}")
+                cap.setObjectName("muted")
+                self.spots_lay.addWidget(cap)
+                pic = QLabel()
+                pic.setPixmap(pm)
+                self.spots_lay.addWidget(pic)
+                shown += 1
+        finally:
+            QApplication.restoreOverrideCursor()
+        pages = ", ".join(str(p) for p in c.pages[:12]) + ("…" if len(c.pages) > 12 else "")
+        more = QLabel(("" if shown else "No picture of this word on the scan.\n\n") +
+                      f"Flagged {c.flagged} time{'s' if c.flagged != 1 else ''}"
+                      + (f", on page{'s' if len(c.pages) != 1 else ''} {pages}" if pages else "") +
+                      f".\nRead clearly {c.clear} times elsewhere.")
+        more.setWordWrap(True)
+        self.spots_lay.addWidget(more)
+
+    def _crop(self, page: int, box) -> QPixmap | None:
+        """The word on the scan, with a little of the line around it, the word boxed."""
+        img = self._page(page)
+        pj = self._pages.get(str(page)) or {}
+        if img is None or not pj.get("width") or not pj.get("height"):
+            return None
+        sx, sy = img.width / pj["width"], img.height / pj["height"]
+        x0, y0, x1, y1 = box
+        h = max(1.0, (y1 - y0))
+        cx0, cy0 = max(0, int((x0 - 5 * h) * sx)), max(0, int((y0 - 0.8 * h) * sy))
+        cx1, cy1 = min(img.width, int((x1 + 5 * h) * sx)), min(img.height, int((y1 + 0.8 * h) * sy))
+        if cx1 <= cx0 or cy1 <= cy0:
+            return None
+        crop = img.crop((cx0, cy0, cx1, cy1))
+        crop = theme.phosphorize(crop) if theme.is_retro() else crop.convert("RGB")
+        qimg = QImage(crop.tobytes("raw", "RGB"), crop.width, crop.height, crop.width * 3,
+                      QImage.Format_RGB888).copy()
+        f = min(3.0, PREVIEW_W / max(1, crop.width))
+        pm = QPixmap.fromImage(qimg).scaled(max(1, int(crop.width * f)), max(1, int(crop.height * f)),
+                                            Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        p = QPainter(pm)
+        col = QColor(theme.T["accent"]) if theme.is_retro() else QColor(255, 70, 0)
+        p.setPen(QPen(col, 2))
+        p.drawRect(QRectF((x0 * sx - cx0) * f - 3, (y0 * sy - cy0) * f - 3,
+                          (x1 - x0) * sx * f + 6, (y1 - y0) * sy * f + 6))
+        p.end()
+        return pm
