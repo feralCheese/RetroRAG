@@ -212,29 +212,36 @@ def deletion_edits(text: str, spans: list[tuple[int, int]]) -> list[tuple[int, i
 # '$D4l8' for $D418, '$DO20' for $D020, '53O80' for 53080, 'SD020' for $D020. Inside a number such a letter can only
 # be a misread. Part names (Z80, 74LS00, 6502A) keep their letters: a decimal number is only fixed inside, never at
 # its ends, and one with letters that aren't look-alikes is left alone.
+# Some books print zero with a slash through it (Ø: Acorn's, and many German ones), which the English model has
+# never seen: it comes out as G, ¢, O - or 6, 8, 9, which no rule can tell from real digits. In such a book a G or ¢
+# in a number is a 0, not a 6 (see zeros_slashed).
 _AS_DIGIT = {"l": "1", "I": "1", "|": "1", "i": "1", "O": "0", "o": "0", "Q": "0", "S": "5", "s": "5", "G": "6",
-             "Z": "2", "z": "2", "g": "9", "B": "8"}
-_HEX_PREFIX = re.compile(r"^(\$|&|0x)([0-9A-Za-z|]{2,8})$")
+             "Z": "2", "z": "2", "g": "9", "B": "8", "Ø": "0", "ø": "0"}
+_AS_DIGIT_SLASHED = dict(_AS_DIGIT, G="0", **{"¢": "0"})
+_HEX_PREFIX = re.compile(r"^(\$|&|0x)([0-9A-Za-z|Øø¢]{2,8})$")
 _DOLLAR_AS_S = re.compile(r"^S([0-9A-FOlI]{4})$")
-_DECIMAL = re.compile(r"^\d[\dlIOoSZG]{1,6}\d$")         # not |: 2|16 is C
+_DECIMAL = re.compile(r"^\d[\dlIOoSZGØø¢]{1,6}\d$")         # not |: 2|16 is C
+_DECIMAL_SLASHED = re.compile(r"^\d[\dlIOoSZGØø¢]{1,6}[\dGØø¢]$")   # 256Ø read as 256G
 _SEP = r"\s{},;:()=+*/<>\[\]-"                     # BASIC and assembler: POKE 53280,0  PEEK(53280)  $D400-$D41C
 _PART = re.compile(rf"[^{_SEP}]+")
 _TOKEN = re.compile(rf"\{{\?(?P<m>.+?)\|(?P<c>\d+)\?\}}|(?P<p>[^{_SEP}]+)")
 _EDGE = ".,;:!?()[]\"'`"
 
 
-def number_fix(word: str) -> str | None:
+def number_fix(word: str, zero_slashed: bool = False) -> str | None:
     """What a number OCR read with a letter in it should say, or None if it isn't one: '$D4l8' -> '$D418',
-    '53O80' -> '53080', 'SD020' -> '$D020', '&FFEl' -> '&FFE1'; 'Z80', '$FFD2', '74LS00', 'SAVE' -> None."""
+    '53O80' -> '53080', 'SD020' -> '$D020', '&FFEl' -> '&FFE1'; 'Z80', '$FFD2', '74LS00', 'SAVE' -> None.
+    zero_slashed: the book prints zero as Ø, so '&COG' -> '&C00' (else G is a 6)."""
+    digit = _AS_DIGIT_SLASHED if zero_slashed else _AS_DIGIT
     m = _HEX_PREFIX.match(word)
     if m:
         pre, body = m.groups()
-        fixed = "".join(ch if ch in "0123456789abcdefABCDEF" else _AS_DIGIT.get(ch, "?") for ch in body)
+        fixed = "".join(ch if ch in "0123456789abcdefABCDEF" else digit.get(ch, "?") for ch in body)
         if "?" in fixed or fixed == body:
             return None
         if body.isalpha() and len(body) > 4:          # '$Sales' - a word, not a number
             return None
-        if not any(ch.isdigit() for ch in body) and any(ch.islower() and ch != "l" for ch in body):
+        if not any(ch.isdigit() for ch in body) and any(ch.islower() and ch not in "lø" for ch in body):
             return None                               # '&base', '&fi' (C), '$CasS' - words; '$Dl', '$EO' are numbers
         if body[-1] == "s" and all(ch in "0123456789abcdefABCDEF" for ch in body[:-1]):
             return None                               # '$80s' - a plural
@@ -244,20 +251,20 @@ def number_fix(word: str) -> str | None:
     m = _DOLLAR_AS_S.match(word)
     if m and sum(ch.isdigit() for ch in m.group(1)) >= 2:
         return "$" + "".join(_AS_DIGIT.get(ch, ch) if ch in "OlI" else ch for ch in m.group(1))
-    if _DECIMAL.match(word):
-        fixed = "".join(_AS_DIGIT.get(ch, ch) for ch in word)
+    if (_DECIMAL_SLASHED if zero_slashed else _DECIMAL).match(word):
+        fixed = "".join(digit.get(ch, ch) for ch in word)
         if fixed != word and fixed.isdigit() and sum(ch.isdigit() for ch in word) >= 3 \
                 and sum(not ch.isdigit() for ch in word) <= 2:
             return fixed
     return None
 
 
-def _fix_in(s: str):
+def _fix_in(s: str, zero_slashed: bool = False):
     """(the first number in `s` read with a letter, its fix, `s` with every such number fixed), or None."""
     first, out, pos = None, [], 0
     for p in _PART.finditer(s):
         word = p.group().strip(_EDGE)
-        fix = number_fix(word) if word else None
+        fix = number_fix(word, zero_slashed) if word else None
         if not fix:
             continue
         a = p.start() + p.group().index(word)
@@ -267,11 +274,51 @@ def _fix_in(s: str):
     return (first[0], first[1], "".join(out) + s[pos:]) if first else None
 
 
-def misread_numbers(text: str, ocr: dict | None, threshold: int = 70) -> list[Candidate]:
+def zeros_slashed(text: str, ocr: dict | None) -> bool:
+    """Does this book print zero with a slash (Ø)? What the user said (the OCR record's "zero_slashed"); else the
+    corrections already made in it (G -> 0 in a number, or G -> 6); else whether OCR read G (or Ø) inside its hex
+    numbers - which in an ordinary book it hardly ever does - more than now and then."""
+    if ocr and "zero_slashed" in ocr:
+        return bool(ocr["zero_slashed"])
+    pages = (ocr or {}).get("pages") or {}
+    g0 = g6 = 0
+    tok = re.compile(r"\{\?.+?\|\d+\?\}|\S+")
+    for n, body in split_pages(text):                 # corrections: the OCR record's words against the text now
+        pj = pages.get(str(n)) if n is not None else None
+        if not pj:
+            continue
+        jl = [ln["words"] for ln in pj.get("lines", []) if ln.get("words")]
+        tl = [ln for ln in body.splitlines() if ln.strip()]
+        if len(jl) != len(tl):
+            continue
+        for ws, line in zip(jl, tl):
+            now = tok.findall(line)
+            if len(now) != len(ws):
+                continue
+            for w, t in zip(ws, now):
+                read, t = w.get("t", "").strip(_EDGE), t.strip(_EDGE)
+                if MARKER_RE.fullmatch(t) or read == t or len(read) != len(t) or not re.search(r"\d", t):
+                    continue
+                g0 += sum(a == "G" and b == "0" for a, b in zip(read, t))
+                g6 += sum(a == "G" and b == "6" for a, b in zip(read, t))
+    if g0 != g6:
+        return g0 > g6
+    words = [w.get("t", "") for pj in pages.values() for ln in pj.get("lines", []) for w in ln.get("words", [])] \
+        if pages else MARKER_RE.sub(lambda m: m.group(1), text).split()
+    hexes = [w.strip(_EDGE) for w in words if re.match(r"^[$&][0-9A-Za-z|Øø¢]{2,8}[.,;:)]*$", w)]
+    g = sum(h[1:].count("G") + h.count("Ø") + h.count("ø") for h in hexes)
+    zeros = sum(h[1:].count("0") for h in hexes)
+    return g >= 2 and g >= 0.1 * zeros
+
+
+def misread_numbers(text: str, ocr: dict | None, threshold: int = 70,
+                    zero_slashed: bool | None = None) -> list[Candidate]:
     """Numbers and addresses in `text` with a letter OCR read for a digit (see number_fix), flagged or not, grouped
     by how they were read, most frequent first. Each carries the edits that fix it. Pages with no OCR record (a PDF's
-    own text) only have their flagged words looked at."""
+    own text) only have their flagged words looked at. zero_slashed: None works it out (zeros_slashed)."""
     from .textutil import PAGE_RE
+    if zero_slashed is None:
+        zero_slashed = zeros_slashed(text, ocr)
     pages = (ocr or {}).get("pages") or {}
     found: dict[str, Candidate] = {}
     ms = list(PAGE_RE.finditer(text))
@@ -282,7 +329,7 @@ def misread_numbers(text: str, ocr: dict | None, threshold: int = 70) -> list[Ca
         for m in _TOKEN.finditer(text, lo, hi):
             if m.group("m") is None and not scanned:
                 continue
-            got = _fix_in(m.group("m") if m.group("m") is not None else m.group("p"))
+            got = _fix_in(m.group("m") if m.group("m") is not None else m.group("p"), zero_slashed)
             if not got:
                 continue
             word, fix, new = got                      # a flagged word's marker goes: the doubt was the number

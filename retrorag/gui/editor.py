@@ -987,17 +987,21 @@ class ProofEditor(QWidget):
     def fix_numbers(self):
         """Fix, after a look at the list, addresses and numbers OCR read with a letter for a digit ($D4l8)."""
         from PySide6.QtWidgets import QApplication, QDialog
-        from ..proofing import misread_numbers
+        from ..proofing import misread_numbers, zeros_slashed
         from .confirm_words import ConfirmWordsDialog
         if self.text.isReadOnly():
             return
         text = self.text.toPlainText()
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            cands = misread_numbers(text, self.ocr, self.threshold)
+            slashed = zeros_slashed(text, self.ocr)
+            cands = misread_numbers(text, self.ocr, self.threshold, slashed)
+            other = misread_numbers(text, self.ocr, self.threshold, not slashed)
         finally:
             QApplication.restoreOverrideCursor()
-        if not cands:
+        # the slashed-zero box only when it makes a difference here: a G or ¢ in a number
+        differs = {c.word: c.fix for c in cands} != {c.word: c.fix for c in other}
+        if not cands and not differs:
             QMessageBox.information(self, "Fix numbers read with letters",
                                     "No address or number here has a letter read for a digit ($D4l8, $FFOB, SD020)"
                                     + ("." if self.ocr else " among the flagged words (its other text is the PDF's "
@@ -1007,11 +1011,19 @@ class ProofEditor(QWidget):
         def page_image(n):
             return self._img_cache.get(n) or render_page(self.lib, self.doc, n, dpi=150)
 
-        dlg = ConfirmWordsDialog(self, cands, page_image, (self.ocr or {}).get("pages", {}), mode="fix")
+        option = ("This book prints zero with a slash (Ø): a G or ¢ in a number is a 0",
+                  "Acorn's manuals and many German ones print zero as Ø, which OCR reads as G or ¢ (and sometimes as "
+                  "6, 8 or 9: check those against the scan). Ticked, &COG becomes &C00; unticked, a G is taken for a "
+                  "6. RetroRAG remembers this for the book.", slashed,
+                  lambda on: misread_numbers(text, self.ocr, self.threshold, on)) if differs else None
+        dlg = ConfirmWordsDialog(self, cands, page_image, (self.ocr or {}).get("pages", {}), mode="fix",
+                                 option=option)
         if dlg.exec() != QDialog.Accepted or self.text.toPlainText() != text:
             return
+        if dlg.option is not None:
+            self._remember_zero_slashed(dlg.option.isChecked())
         fixes = dlg.fixes()
-        edits = sorted(((a, b, new.replace(c.fix, fixes[c.word], 1)) for c in cands if c.word in fixes
+        edits = sorted(((a, b, new.replace(c.fix, fixes[c.word], 1)) for c in dlg.cands if c.word in fixes
                         for a, b, new in c.edits), reverse=True)
         if not edits:
             return
@@ -1025,6 +1037,20 @@ class ProofEditor(QWidget):
         n = len(edits)
         self.saved_lbl.setText(f"Fixed {n:,} number{'s' if n != 1 else ''} - Save to keep the change")
         QTimer.singleShot(6000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
+
+    def _remember_zero_slashed(self, on: bool) -> None:
+        """Keep 'this book prints zero with a slash' in its OCR record (it travels with the file)."""
+        import json
+        from ..ocr import load_ocr_json
+        p = self.lib.ocr_json_path(self.doc)
+        if not p.exists():
+            return
+        js = load_ocr_json(self.lib, self.doc)
+        if js.get("zero_slashed") is not on:
+            js["zero_slashed"] = on
+            p.write_text(json.dumps(js, separators=(",", ":")), "utf-8")
+        if self.ocr is not None:
+            self.ocr["zero_slashed"] = on
 
     def fix_spellings(self):
         """Fix, after a look at the list, names and words OCR spelt with look-alike letters (flpl_ for flp1_), going

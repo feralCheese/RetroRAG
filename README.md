@@ -179,6 +179,12 @@ Windows 11-style light and dark themes using the Segoe Fluent icon set. *View �
      to change it, untick any that are right as they are, and fix the rest in one go; Ctrl+Z undoes it. Part
      numbers like `Z80` or `74LS00`, words like `&base` in C code, and plurals like `$80s` are left alone. A
      Commodore reference book here had 118 of them.
+     **Zero with a slash through it (Ø)**, as Acorn's manuals and many German ones print it, is a character OCR's
+     English model has never seen: it comes out as G or ¢ (`&C00` as `&COG`), and sometimes as 6, 8 or 9. In such a
+     book a G in a number is a 0, not a 6. The list has a box for it, *This book prints zero with a slash*, ticked by
+     itself where the corrections already made in the book turned G into 0, or where G turns up in its hex numbers
+     at all; your choice is kept with the book. A slashed zero read as 6, 8 or 9 can't be told from the real digit,
+     so check numbers like those against the scan.
    - **Fix spellings read with look-alike letters** (*More* menu): a name a book uses again and again comes back
      from OCR spelt several ways, often without a flag: a QL drive `flp1_` as `flpl_` or `fip1_`, `COPY_O` as
      `COPY__O` (a wide underscore read as two), an Amiga `DoIO` as `DolO`, *Toolkit* as `Tooikit`. Spellings that

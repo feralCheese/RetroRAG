@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QHeaderView,
                                QLabel, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..proofing import CLEAR, MIN_CLEAR, Candidate
@@ -43,9 +43,11 @@ MODES = {
 
 
 class ConfirmWordsDialog(QDialog):
-    def __init__(self, parent, cands: list[Candidate], render, ocr_pages: dict, mode: str = "accept"):
+    def __init__(self, parent, cands: list[Candidate], render, ocr_pages: dict, mode: str = "accept",
+                 option: tuple | None = None):
         """render(page) -> PIL image of that page, or None; ocr_pages: the OCR record's pages (their pixel sizes);
-        mode: "accept", "delete" or "fix"."""
+        mode: "accept", "delete", "fix" or "spell"; option: (label, tooltip, checked, redo) for a checkbox above the
+        list that changes what's in it: redo(checked) -> the candidates then."""
         super().__init__(parent)
         self.mode = mode
         self.m = MODES[mode]
@@ -59,9 +61,17 @@ class ConfirmWordsDialog(QDialog):
         intro = QLabel(self.m["intro"])
         intro.setWordWrap(True)
         lay.addWidget(intro)
+        self.option = None
+        if option:
+            label, tip, checked, self._redo = option
+            self.option = QCheckBox(label)
+            self.option.setToolTip(tip)
+            self.option.setChecked(checked)
+            self.option.toggled.connect(self._option_toggled)
+            lay.addWidget(self.option)
 
         body = QHBoxLayout()
-        self.table = QTableWidget(len(cands), 4)
+        self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["Word" if mode == "accept" else "Read as",
                                               "Times" if fixing else "Flagged", self.m["col"], "Lowest %"])
         self.table.verticalHeader().hide()
@@ -73,29 +83,7 @@ class ConfirmWordsDialog(QDialog):
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
         for col in (1, 2, 3):
             hh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
-        self.table.blockSignals(True)
-        for r, c in enumerate(cands):
-            it = QTableWidgetItem(c.word)
-            it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            it.setCheckState(Qt.Checked)
-            it.setData(Qt.UserRole, r)
-            it.setFont(theme.mono_font(10))
-            self.table.setItem(r, 0, it)
-            third = c.why if mode == "delete" else c.fix if fixing else c.clear
-            lowest = c.lowest if not fixing or c.lowest < 100 else ""       # not flagged: read confidently
-            for col, v in ((1, c.flagged), (2, third), (3, lowest)):
-                x = QTableWidgetItem()
-                x.setData(Qt.DisplayRole, v)
-                x.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | (Qt.ItemIsEditable if fixing and col == 2
-                                                                     else Qt.NoItemFlags))
-                if fixing and col == 2:
-                    x.setFont(theme.mono_font(10))
-                    x.setToolTip("Double-click to change it")
-                x.setTextAlignment((Qt.AlignLeft if isinstance(v, str) else Qt.AlignRight) | Qt.AlignVCenter)
-                self.table.setItem(r, col, x)
-        self.table.blockSignals(False)
-        self.table.setSortingEnabled(True)
-        self.table.sortItems(1, Qt.DescendingOrder)
+        self._fill(cands)
         body.addWidget(self.table, 1)
 
         right = QVBoxLayout()
@@ -131,6 +119,48 @@ class ConfirmWordsDialog(QDialog):
         self.resize(900, 620)
         if cands:
             self.table.setCurrentCell(0, 0)
+
+    def _fill(self, cands: list[Candidate]) -> None:
+        mode, fixing = self.mode, self.fixing
+        self.cands = cands
+        self.table.setSortingEnabled(False)
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(cands))
+        for r, c in enumerate(cands):
+            it = QTableWidgetItem(c.word)
+            it.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            it.setCheckState(Qt.Checked)
+            it.setData(Qt.UserRole, r)
+            it.setFont(theme.mono_font(10))
+            self.table.setItem(r, 0, it)
+            third = c.why if mode == "delete" else c.fix if fixing else c.clear
+            lowest = c.lowest if not fixing or c.lowest < 100 else ""       # not flagged: read confidently
+            for col, v in ((1, c.flagged), (2, third), (3, lowest)):
+                x = QTableWidgetItem()
+                x.setData(Qt.DisplayRole, v)
+                x.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | (Qt.ItemIsEditable if fixing and col == 2
+                                                                     else Qt.NoItemFlags))
+                if fixing and col == 2:
+                    x.setFont(theme.mono_font(10))
+                    x.setToolTip("Double-click to change it")
+                x.setTextAlignment((Qt.AlignLeft if isinstance(v, str) else Qt.AlignRight) | Qt.AlignVCenter)
+                self.table.setItem(r, col, x)
+        self.table.blockSignals(False)
+        self.table.setSortingEnabled(True)
+        self.table.sortItems(1, Qt.DescendingOrder)
+
+    def _option_toggled(self, checked: bool) -> None:
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self._fill(self._redo(checked))
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._update_ok()
+        if self.cands:
+            self.table.setCurrentCell(0, 0)
+            self._show(0)
+        else:
+            self._show(-1)
 
     # ------------------------------------------------------------------
     def _cand(self, row: int) -> Candidate | None:
