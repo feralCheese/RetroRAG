@@ -481,6 +481,10 @@ class ProofEditor(QWidget):
         mm.addAction("Fix numbers read with letters…", self.fix_numbers).setToolTip(
             "Fix in one go addresses and numbers OCR read with a look-alike letter for a digit - $D4l8 for $D418, "
             "$FFOB for $FF0B, SD020 for $D020 - after a look at the list")
+        mm.addAction("Fix spellings read with look-alike letters…", self.fix_spellings).setToolTip(
+            "Fix in one go names and words spelt with a letter OCR mixes up (l/1/i/I, O/0, rn/m, a doubled "
+            "underscore) where the book and the system's exact documents spell them the other way - flpl_ for "
+            "flp1_, COPY__O for COPY_O - accepted words included, after a look at the list")
         mm.addAction("Accept all flagged words on this page", self.accept_page)
         mm.addAction("Accept all flagged words in document…", self.accept_all)
         mm.addSeparator()
@@ -1020,6 +1024,50 @@ class ProofEditor(QWidget):
         c.endEditBlock()
         n = len(edits)
         self.saved_lbl.setText(f"Fixed {n:,} number{'s' if n != 1 else ''} - Save to keep the change")
+        QTimer.singleShot(6000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
+
+    def fix_spellings(self):
+        """Fix, after a look at the list, names and words OCR spelt with look-alike letters (flpl_ for flp1_), going
+        by how the book and the system's documents with exact text spell them."""
+        from PySide6.QtWidgets import QApplication, QDialog
+        from ..proofing import misread_spellings, spelling_edits, spelling_evidence
+        from .confirm_words import ConfirmWordsDialog
+        if self.text.isReadOnly():
+            return
+        text = self.text.toPlainText()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            exact, known = spelling_evidence(self.lib, self.doc)
+            cands = misread_spellings(text, self.ocr, exact, known, self.threshold)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if not cands:
+            QMessageBox.information(self, "Fix spellings read with look-alike letters",
+                                    "Nothing here is spelt with a look-alike letter (flpl_ for flp1_, Tooikit for "
+                                    "Toolkit) where the book and the system's documents with exact text spell it "
+                                    "the other way." + ("" if exact else " (This system has no documents with exact "
+                                                        "text - digital PDFs, text or source files - to go by, so "
+                                                        "only ordinary words were checked.)"))
+            return
+
+        def page_image(n):
+            return self._img_cache.get(n) or render_page(self.lib, self.doc, n, dpi=150)
+
+        dlg = ConfirmWordsDialog(self, cands, page_image, (self.ocr or {}).get("pages", {}), mode="spell")
+        if dlg.exec() != QDialog.Accepted or self.text.toPlainText() != text:
+            return
+        edits = spelling_edits(text, self.ocr, dlg.fixes())
+        if not edits:
+            return
+        c = QTextCursor(self.text.document())       # not the user's cursor: theirs stays where it was
+        c.beginEditBlock()
+        for a, b, new in edits:                     # last first, so the earlier positions still hold
+            c.setPosition(a)
+            c.setPosition(b, QTextCursor.KeepAnchor)
+            c.insertText(new)
+        c.endEditBlock()
+        n = len(edits)
+        self.saved_lbl.setText(f"Fixed {n:,} word{'s' if n != 1 else ''} - Save to keep the change")
         QTimer.singleShot(6000, self.saved_lbl, lambda: self.saved_lbl.setText(""))
 
     def accept_all(self):

@@ -308,6 +308,212 @@ def misread_numbers(text: str, ocr: dict | None, threshold: int = 70) -> list[Ca
     return sorted(found.values(), key=lambda c: (-c.flagged, c.word.lower()))
 
 
+# ---------------------------------------------------------------------- spellings read with look-alike letters
+# A name a book uses again and again - a QL drive like flp1_, a keyword like COPY_O, an Amiga call like DoIO - comes
+# back from OCR spelt several ways: flpl_, fip1_, flp1__ (a wide underscore read as two), DolO. The right one is the
+# spelling the system's documents with real text use (digital PDFs, text files, source code), or for an ordinary
+# word, the one the book mostly has. A book's own majority isn't enough on its own: OCR can misread a name the same
+# way every time (move.1 for move.l).
+_LOOK = str.maketrans({"l": "1", "I": "1", "|": "1", "i": "1", "!": "1", "O": "0", "o": "0", "Q": "0"})
+_WSEP = r"\s{},;:()=+*<>\[\]-"                  # '/' and '.' stay inside a word: I/O, move.l, he11o.c
+_WPART = re.compile(rf"[^{_WSEP}]+")
+_WTOKEN = re.compile(rf"\{{\?(?P<m>.+?)\|(?P<c>\d+)\?\}}|(?P<p>[^{_WSEP}]+)")
+_SEG = re.compile(r"[A-Za-z0-9|!]+_*")
+MIN_EXACT = 2                                   # times the right spelling must be in the system's exact text
+
+
+def lookalike_key(s: str) -> str:
+    """Spellings that differ only by look-alike letters share a key: flp1_, flpl_, fip1_, flp1__ -> f1p1_."""
+    return re.sub(r"_+", "_", s.replace("rn", "m")).translate(_LOOK)
+
+
+def _units(word: str) -> list[tuple[int, int, str]]:
+    """(start, end, unit): the word itself and, when it joins names with underscores, each name:
+    'flp2_fred' -> flp2_fred, flp2_, fred."""
+    out = [(0, len(word), word)]
+    if "_" in word.strip("_"):
+        out += [(m.start(), m.end(), m.group(0)) for m in _SEG.finditer(word)]
+    return out
+
+
+def _words(s: str):
+    """(start, end, word) for each word in `s`, the punctuation around it left out."""
+    for m in _WPART.finditer(s):
+        w = m.group().strip(_EDGE)
+        if len(w) >= 3:
+            a = m.start() + m.group().index(w)
+            yield a, a + len(w), w
+
+
+def count_spellings(texts) -> Counter:
+    """How often each word and name is spelt each way in `texts` (exact text: digital documents, source code)."""
+    out: Counter = Counter()
+    for t in texts:
+        for _, _, w in _words(t):
+            for _, _, u in _units(w):
+                if len(u.strip("_")) >= 3:
+                    out[u] += 1
+    return out
+
+
+def spelling_fixes(text: str, exact: Counter, known: Counter) -> dict[str, tuple[str, str]]:
+    """{spelling: (fix, why)} for the spellings in `text` that are look-alike misreads of a better-attested one.
+    `exact`: count_spellings of the system's documents with exact text; `known`: lowercase words of the library's
+    exact prose, so a real word ('ill', 'Walt') isn't 'fixed' into another ('111', 'Wait')."""
+    n_text: Counter = Counter()
+    for _, _, w in _words(MARKER_RE.sub(lambda m: f" {m.group(1)} ", text)):
+        for _, _, u in _units(w):
+            if len(u.strip("_")) >= 3:
+                n_text[u] += 1
+    classes: dict[str, set] = {}
+    for u in n_text:
+        classes.setdefault(lookalike_key(u), set()).add(u)
+    for u, n in exact.items():                  # the right spelling may only be in the exact documents (COPY_O)
+        if n >= MIN_EXACT:
+            k = lookalike_key(u)
+            if k in classes:
+                classes[k].add(u)
+
+    def backed(s):
+        return exact[s] >= MIN_EXACT or (s.isalpha() and known[s.lower()] >= 2 and n_text[s] >= 3)
+
+    out: dict[str, tuple[str, str]] = {}
+    for spellings in classes.values():
+        if len(spellings) < 2:
+            continue
+        score = {s: 3 * exact[s] + n_text[s] for s in spellings}
+        t = max(spellings, key=lambda s: (backed(s), score[s], exact[s], s))
+        if not backed(t):
+            continue                            # nothing outside this book says it's right
+        for s in [s for s in spellings if s != t and not n_text[s]]:
+            spellings.discard(s)                # exact spellings this book doesn't have: nothing to fix
+        for s in spellings:
+            if s == t or s.lower() == t.lower() or exact[s] * 10 > exact[t] or score[t] < 3 * score[s]:
+                continue
+            if (s.isalpha() and known[s.lower()] >= 2) or s.isdigit() or number_fix(s):
+                continue                        # a real word, a number ('111' isn't 'III'); Fix numbers does $D4l8
+            why = (f"{t} {n_text[t]} time{'s' if n_text[t] != 1 else ''} in this book" if n_text[t] else "") + \
+                  (", " if n_text[t] and exact[t] else "") + \
+                  (f"{exact[t]} in the system's documents with exact text" if exact[t] else "")
+            out[s] = (t, why)
+    return out
+
+
+def _fixed_word(word: str, fixes: dict[str, str]) -> str | None:
+    """`word` with its look-alike spellings fixed (the whole word, else each name in it), or None if none is."""
+    if word in fixes:
+        return fixes[word]
+    parts, pos, changed = [], 0, False
+    for a, b, u in _units(word)[1:]:
+        if u in fixes:
+            parts.append(word[pos:a] + fixes[u])
+            pos, changed = b, True
+    return "".join(parts) + word[pos:] if changed else None
+
+
+def spelling_edits(text: str, ocr: dict | None, fixes: dict[str, str]) -> list[tuple[int, int, str]]:
+    """The edits (last first) that make `fixes` ({spelling: fix}) in `text`: flagged words anywhere (their marker
+    goes), and words read confidently on OCR'd pages - a misread you accepted earlier is found again. A PDF's own
+    text on other pages is left alone."""
+    from .textutil import PAGE_RE
+    pages = (ocr or {}).get("pages") or {}
+    ms = list(PAGE_RE.finditer(text))
+    segs = [(None, 0, ms[0].start() if ms else len(text))] + \
+           [(int(m.group(1)), m.end(), ms[i + 1].start() if i + 1 < len(ms) else len(text)) for i, m in enumerate(ms)]
+    edits = []
+    for n, lo, hi in segs:
+        scanned = n is not None and str(n) in pages
+        for m in _WTOKEN.finditer(text, lo, hi):
+            if m.group("m") is not None:
+                inner = m.group("m")
+                out, pos, changed = [], 0, False
+                for a, b, w in _words(inner):
+                    f = _fixed_word(w, fixes)
+                    if f is not None:
+                        out.append(inner[pos:a] + f)
+                        pos, changed = b, True
+                if changed:
+                    edits.append((m.start(), m.end(), "".join(out) + inner[pos:]))
+            elif scanned:
+                for a, b, w in _words(m.group("p")):
+                    f = _fixed_word(w, fixes)
+                    if f is not None:
+                        edits.append((m.start() + a, m.start() + b, f))
+    return sorted(edits, reverse=True)
+
+
+def misread_spellings(text: str, ocr: dict | None, exact: Counter, known: Counter,
+                      threshold: int = 70) -> list[Candidate]:
+    """The look-alike misreads in `text` (see spelling_fixes) that spelling_edits would fix, one per spelling, most
+    frequent first, each with its fix, why, where it's flagged and where it is on the scan."""
+    fixes = spelling_fixes(text, exact, known)
+    if not fixes:
+        return []
+    from .textutil import PAGE_RE
+    pages = (ocr or {}).get("pages") or {}
+    found: dict[str, Candidate] = {}
+    ms = list(PAGE_RE.finditer(text))
+    segs = [(None, 0, ms[0].start() if ms else len(text))] + \
+           [(int(m.group(1)), m.end(), ms[i + 1].start() if i + 1 < len(ms) else len(text)) for i, m in enumerate(ms)]
+    for n, lo, hi in segs:
+        scanned = n is not None and str(n) in pages
+        for m in _WTOKEN.finditer(text, lo, hi):
+            flagged = m.group("m") is not None
+            if not flagged and not scanned:
+                continue
+            for _, _, w in _words(m.group("m") if flagged else m.group("p")):
+                hits = [w] if w in fixes else [u for _, _, u in _units(w)[1:] if u in fixes]
+                for s in hits:
+                    c = found.setdefault(s, Candidate(s, fix=fixes[s][0], why=fixes[s][1]))
+                    c.flagged += 1
+                    if flagged:
+                        c.lowest = min(c.lowest, int(m.group("c")))
+                    if n is not None and (not c.pages or c.pages[-1] != n):
+                        c.pages.append(n)
+    for c in found.values():                          # where each is on the scan
+        for pn, pj in sorted(pages.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 0):
+            if len(c.spots) >= SPOTS:
+                break
+            if int(pn) not in c.pages:
+                continue
+            for line in pj.get("lines", []):
+                w = next((w for w in line.get("words", []) if any(
+                    c.word == x or c.word in [u for _, _, u in _units(x)[1:]] for _, _, x in _words(w.get("t", "")))),
+                    None)
+                if w:
+                    c.spots.append((int(pn), w["b"]))
+                    break
+    return sorted(found.values(), key=lambda c: (-c.flagged, c.word.lower()))
+
+
+_SPELL_CACHE: dict = {}
+
+
+def spelling_evidence(lib, d) -> tuple[Counter, Counter]:
+    """(exact spellings of the document's system - with its family, variants and, for a peripheral, its hosts -,
+    lowercase words of the library's exact prose). Exact text is what didn't come from OCR: digital PDFs, text and
+    source files. Kept until the index changes."""
+    ver = (str(lib.root), lib.get_meta("index_version", "0"))
+    scope = set(lib.system_scope(d.system_id)) if d.system_id else set()
+    for r in lib.conn().execute("SELECT host_id FROM system_hosts WHERE system_id=?", (d.system_id,)).fetchall():
+        scope |= set(lib.system_scope(r[0]))
+    key = (ver, tuple(sorted(scope)))
+    if key not in _SPELL_CACHE:
+        if len(_SPELL_CACHE) > 8:
+            _SPELL_CACHE.clear()
+        rows = lib.conn().execute(
+            f"SELECT c.text FROM chunks c JOIN documents d ON d.id = c.doc_id WHERE d.text_status = 'extracted' "
+            f"AND d.id != ? AND d.system_id IN ({','.join('?' * len(scope)) or 'NULL'})", (d.id, *sorted(scope)))
+        _SPELL_CACHE[key] = count_spellings(r[0] for r in rows)
+    if (ver, "known") not in _SPELL_CACHE:
+        known: Counter = Counter()
+        for r in lib.conn().execute("SELECT c.text FROM chunks c JOIN documents d ON d.id = c.doc_id "
+                                    "WHERE d.text_status = 'extracted' AND d.kind != 'code'"):
+            known.update(w.lower() for w in re.findall(r"[A-Za-z]{3,}", r[0]))
+        _SPELL_CACHE[(ver, "known")] = known
+    return _SPELL_CACHE[key], _SPELL_CACHE[(ver, "known")]
+
+
 def apply_edits(text: str, edits: list[tuple[int, int, str]]) -> str:
     for a, b, new in sorted(edits, reverse=True):
         text = text[:a] + new + text[b:]

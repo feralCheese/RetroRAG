@@ -1,6 +1,6 @@
 """Review lists for clearing flagged OCR words in one go (see ..proofing): accepting words read clearly elsewhere in
 the book, deleting marks on the page (dotted rules, stars, bullets) that OCR read as words, and fixing numbers read
-with a letter in them ($D4l8 for $D418)."""
+with a letter in them ($D4l8 for $D418), and spellings read with look-alike letters (flpl_ for flp1_)."""
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
@@ -31,6 +31,14 @@ MODES = {
               "0, S for 5 or $, G for 6 ($D4l8, $FFOB, SD020). Inside a number such a letter can only be a misread. "
               "Click one to see it on the scan, double-click its fix to change it, untick any that are right as "
               "they are, then fix the rest. Ctrl+Z undoes it."),
+    "spell": dict(
+        title="Fix spellings read with look-alike letters", col="Fix to", verb="Fix", noun="word",
+        intro="These words and names are spelt here with a letter OCR mixes up with another (l, 1, i and I; O and 0; "
+              "rn and m; a wide underscore read as two), where this book and the system's documents with exact text "
+              "(digital PDFs, text and source files) spell them the other way: flpl_ for flp1_, COPY__O for COPY_O, "
+              "Tooikit for Toolkit. Words you've already accepted are looked at too. Click one to see it on the scan, "
+              "double-click its fix to change it, untick any that are right as they are, then fix the rest. Ctrl+Z "
+              "undoes it."),
 }
 
 
@@ -41,6 +49,7 @@ class ConfirmWordsDialog(QDialog):
         super().__init__(parent)
         self.mode = mode
         self.m = MODES[mode]
+        fixing = self.fixing = mode in ("fix", "spell")
         self.setWindowTitle(self.m["title"])
         self.cands = cands
         self._render = render
@@ -54,12 +63,12 @@ class ConfirmWordsDialog(QDialog):
         body = QHBoxLayout()
         self.table = QTableWidget(len(cands), 4)
         self.table.setHorizontalHeaderLabels(["Word" if mode == "accept" else "Read as",
-                                              "Times" if mode == "fix" else "Flagged", self.m["col"], "Lowest %"])
+                                              "Times" if fixing else "Flagged", self.m["col"], "Lowest %"])
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed
-                                   if mode == "fix" else QAbstractItemView.NoEditTriggers)
+                                   if fixing else QAbstractItemView.NoEditTriggers)
         hh = self.table.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.Stretch)
         for col in (1, 2, 3):
@@ -72,14 +81,14 @@ class ConfirmWordsDialog(QDialog):
             it.setData(Qt.UserRole, r)
             it.setFont(theme.mono_font(10))
             self.table.setItem(r, 0, it)
-            third = {"delete": c.why, "fix": c.fix}.get(mode, c.clear)
-            lowest = c.lowest if mode != "fix" or c.lowest < 100 else ""       # not flagged: read confidently
+            third = c.why if mode == "delete" else c.fix if fixing else c.clear
+            lowest = c.lowest if not fixing or c.lowest < 100 else ""       # not flagged: read confidently
             for col, v in ((1, c.flagged), (2, third), (3, lowest)):
                 x = QTableWidgetItem()
                 x.setData(Qt.DisplayRole, v)
-                x.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | (Qt.ItemIsEditable if mode == "fix" and col == 2
+                x.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | (Qt.ItemIsEditable if fixing and col == 2
                                                                      else Qt.NoItemFlags))
-                if mode == "fix" and col == 2:
+                if fixing and col == 2:
                     x.setFont(theme.mono_font(10))
                     x.setToolTip("Double-click to change it")
                 x.setTextAlignment((Qt.AlignLeft if isinstance(v, str) else Qt.AlignRight) | Qt.AlignVCenter)
@@ -194,11 +203,12 @@ class ConfirmWordsDialog(QDialog):
             QApplication.restoreOverrideCursor()
         pages = ", ".join(str(p) for p in c.pages[:12]) + ("…" if len(c.pages) > 12 else "")
         more = QLabel(("" if shown else "No picture of this on the scan.\n\n") +
-                      ("Read like this" if self.mode == "fix" else "Flagged") +
+                      ("Read like this" if self.fixing else "Flagged") +
                       f" {c.flagged} time{'s' if c.flagged != 1 else ''}"
                       + (f", on page{'s' if len(c.pages) != 1 else ''} {pages}" if pages else "") +
                       {"accept": f".\nRead clearly {c.clear} times elsewhere.",
-                       "fix": f".\nIt becomes {self.table.item(row, 2).text()}."}.get(
+                       "fix": f".\nIt becomes {self.table.item(row, 2).text()}.",
+                       "spell": f".\nIt becomes {self.table.item(row, 2).text()}: {c.why}."}.get(
                           self.mode, f".\n{c.why[:1].upper()}{c.why[1:]}."))
         more.setWordWrap(True)
         self.spots_lay.addWidget(more)
